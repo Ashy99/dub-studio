@@ -1065,8 +1065,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.stream(speaker_preview.video(preview[1]), True)
             if route == "api/project":
                 key = query["id"][0]
-                project = load(key)
-                project["trackHeights"] = read_track_heights(track_heights_path(key))
+                # On Windows an open reader can prevent either file's atomic replacement.
+                with lock:
+                    project = load(key)
+                    project["trackHeights"] = read_track_heights(track_heights_path(key))
                 return self.reply(project)
             if route.startswith("media/"):
                 _, key, name = route.split("/")

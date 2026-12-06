@@ -204,7 +204,8 @@ def worker_main(stage):
                 directory = project_dir(key)
                 directory.mkdir()
                 with tempfile.TemporaryDirectory(dir=stage) as temp:
-                    media = prepare_clip(options, directory, Path(temp), report, args["metadata"])
+                    media = prepare_clip(options, directory, Path(temp), report, args["metadata"],
+                                         source_mix=directory / "source-16k.wav")
                 (directory / "media.json").write_text(json.dumps(media), encoding="utf8")
                 (stage / "result.json").write_text('{"warnings":[],"game":null}', encoding="utf8")
                 return 0

@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,3 +42,31 @@ class LocalTrackHeightsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.track_heights_path("../outside")
         self.assertEqual(server.read_track_heights(self.path), {"role:c":44})
+
+    def test_project_response_releases_save_lock_after_reading_both_files(self):
+        lock = Lock()
+
+        def read_project(key):
+            self.assertTrue(lock.locked())
+            self.assertEqual(key, self.project)
+            return {"id": key}
+
+        def read_heights(path):
+            self.assertTrue(lock.locked())
+            self.assertEqual(path, self.path)
+            return {"stem:guide": 64}
+
+        def response(project):
+            self.assertFalse(lock.locked())
+            return project
+
+        request = SimpleNamespace(route=lambda: ("api/project", {"id": [self.project]}), reply=response)
+        with (
+            patch.object(server, "lock", lock),
+            patch.object(server, "load", read_project),
+            patch.object(server, "read_track_heights", read_heights),
+        ):
+            self.assertEqual(
+                server.Handler.do_GET(request),
+                {"id": self.project, "trackHeights": {"stem:guide": 64}},
+            )

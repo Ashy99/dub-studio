@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import tempfile
@@ -6,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import soundfile as sf
 
 from studio import counted_cast, prepare, speaker_hints, voice_references as vr
 from studio.project import ROOT, load
@@ -21,6 +23,47 @@ def unit(x, y):
 
 
 class VoiceReferenceTests(unittest.TestCase):
+    def test_marked_imports_use_the_same_precise_source_crop_from_preview_or_direct_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            preview = root / "preview"
+            preview.mkdir()
+            source = ROOT / "demo" / "clip.mp4"
+            options = dict(source=str(source), start=2.125, length=4.375, separate=True,
+                           speakerHints=[mark("Mara", 0, 1), mark("Kit", 2, 3)])
+            expected = root / "reference.wav"
+            prepare.ffmpeg(["-ss", "2.125", "-i", source, "-map", "0:a:0", "-t", "4.375",
+                            "-ar", "16000", "-ac", "1", expected])
+            staged = preview / "source-16k.wav"
+            media = prepare.prepare_clip(options, preview, root, lambda _: None, source_mix=staged)
+            (preview / "media.json").write_text(json.dumps(media))
+            samples, rate = sf.read(expected, dtype="int16")
+            self.assertEqual((len(samples), rate, samples.ndim), (70000, 16000, 1))
+            np.testing.assert_array_equal(sf.read(staged, dtype="int16")[0], samples)
+
+            def compare(mono, rows, turns, hints, **kwargs):
+                path = kwargs["original_mix"]()
+                if case == "legacy preview":
+                    self.assertEqual(path.name, "original-16k.wav")
+                else:
+                    if case == "preview":
+                        self.assertEqual(path, staged)
+                    np.testing.assert_array_equal(sf.read(path, dtype="int16")[0], samples)
+                return {}, {}, hints
+
+            for case in ("direct", "preview", "legacy preview"):
+                if case == "legacy preview":
+                    staged.unlink()
+                with self.subTest(case=case), patch.dict(os.environ, DUBSTUDIO_LIBRARY=str(root/"library")), \
+                     patch.object(prepare.analysis, "separate", side_effect=lambda guide,dest,report:
+                                  shutil.copyfile(guide, dest/"backing.wav")), \
+                     patch.object(prepare.analysis, "recognize_speakers", return_value=[(0,4,0)]), \
+                     patch.object(prepare.analysis, "transcribe", return_value=([(0,1,"A line")],"en")), \
+                     patch.object(vr, "match", side_effect=compare) as matcher:
+                    key = prepare.prepare(options, lambda _: None, preview_dir=None if case=="direct" else preview)
+                    matcher.assert_called_once()
+                    self.assertFalse((root/"library"/key/"source-16k.wav").exists())
+
     def test_real_import_uses_unpadded_voice_samples_in_auto_and_counted_casts(self):
         rows = [(a, a + 1, f"Line {i}") for i, a in enumerate((0, 2, 4, 6, 8, 10))]
         hints = [mark(name, a, b) for name, (a, b, _) in zip(("Mara", "Kit", "Mara", "Kit"), rows)]

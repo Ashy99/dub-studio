@@ -577,7 +577,7 @@ def clip_request(options):
     return source, start, length, language
 
 
-def prepare_clip(options, directory, temp, report, metadata=None):
+def prepare_clip(options, directory, temp, report, metadata=None, *, source_mix=None):
     source, start, length, _ = clip_request(options)
     notes = []
     raw, mapping = [], {}
@@ -680,6 +680,12 @@ def prepare_clip(options, directory, temp, report, metadata=None):
             "-map",
             "[v]",
         ]
+    # Keep the cropped source audio for voice comparisons before the gameplay
+    # MP4 goes through another lossy encode. Both outputs use the same seek.
+    voice_output = (
+        ["-map", "0:a:0", "-t", f"{length:.3f}", "-ar", "16000", "-ac", "1", "-map_metadata", "-1", source_mix]
+        if source_mix is not None else []
+    )
     ffmpeg(
         [
             "-ss",
@@ -701,6 +707,7 @@ def prepare_clip(options, directory, temp, report, metadata=None):
             "-movflags",
             "+faststart",
             directory / "clip.mp4",
+            *voice_output,
         ]
     )
     data = json.loads(
@@ -752,8 +759,11 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
     try:
         with tempfile.TemporaryDirectory(prefix="dubstudio-") as scratch:
             temp = Path(scratch)
+            source_mix = (preview_dir or temp) / "source-16k.wav"
             if preview_dir is None:
-                media = prepare_clip(options, directory, temp, report, metadata)
+                compare_voices = options.get("separate", True) and len({hint["name"] for hint in hints}) > 1
+                media = prepare_clip(options, directory, temp, report, metadata,
+                                     source_mix=source_mix if compare_voices else None)
             else:
                 report("Using the clip from speaker marking…")
                 media = json.loads((preview_dir / "media.json").read_bytes())
@@ -884,6 +894,8 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
             voice_matches, voice_marks, provisional = {}, None, {}
             if hints and caption_source != "Local Whisper · stereo duet":
                 def original_mix():
+                    if source_mix.is_file():
+                        return source_mix
                     original = temp / "original-16k.wav"
                     ffmpeg(["-i", directory / "clip.mp4", "-vn", "-ar", "16000", "-ac", "1", original])
                     return original
