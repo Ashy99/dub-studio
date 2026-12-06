@@ -96,13 +96,13 @@ def bounded_lines(rows, windows, duration):
     return result
 
 
-def try_duet(guide: Path, segments: list, language: str, temp: Path, report):
+def try_duet(guide: Path, segments: list, language: str, temp: Path, report, *, mode="fast"):
     import numpy as np
     import soundfile as sf
 
     ids = sorted({who for _, _, who in segments})
     if len(ids) != 2 or sf.info(guide).channels != 2:
-        return []
+        return [], None
     turns = [sorted((a, b) for a, b, who in segments if who == i) for i in ids]
     overlaps = [
         (max(a, s), min(b, e))
@@ -111,7 +111,7 @@ def try_duet(guide: Path, segments: list, language: str, temp: Path, report):
         if min(b, e) - max(a, s) >= 0.20
     ]
     if sum(b - a for a, b in overlaps) < 0.35:
-        return []
+        return [], None
     rate = 16000
     raw = subprocess.run(
         [
@@ -137,11 +137,11 @@ def try_duet(guide: Path, segments: list, language: str, temp: Path, report):
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
     obs = [pan_observations(pcm, rate, turns[i], turns[1 - i]) for i in range(2)]
     if any(item is None for item in obs):
-        return []
+        return [], None
     pan = np.stack([item[0] for item in obs])
     # Columns become unstable when the sources occupy nearly the same position.
     if np.linalg.cond(pan) > 5.5:
-        return []
+        return [], None
     inverse = np.linalg.inv(pan).astype("float32")
     for i, (_, blocks) in enumerate(obs):
         probe = blocks @ inverse
@@ -150,19 +150,20 @@ def try_duet(guide: Path, segments: list, language: str, temp: Path, report):
         # of windows. This allows short reverb tails in otherwise separable stems.
         leakage = powers[:, 1 - i] / np.maximum(powers[:, i], 1e-9)
         if np.median(leakage) > 0.04 or np.percentile(leakage, 75) > 0.10:
-            return []
+            return [], None
     separated = pcm @ inverse
     rows = []
+    languages = {}
     for i, who in enumerate(ids):
         report(f"Transcribing the isolated part for Voice {who + 1}…")
         lane = separated[:, i]
         quiet_scale = max(1.0, float(np.max(np.abs(lane))) / 0.95)
         audio = temp / f"voice-{who}-16k.wav"
         sf.write(audio, lane / quiet_scale, rate, subtype="PCM_16")
-        lines = bounded_lines(
-            analysis.transcribe(audio, language, report), turns[i], len(lane) / rate
-        )
+        draft, detected = analysis.transcribe(audio, language, report, mode=mode, return_language=True)
+        lines = bounded_lines(draft, turns[i], len(lane) / rate)
         if not lines:
-            return []
+            return [], None
+        languages[detected] = languages.get(detected, 0) + sum(b - a for a, b, _ in lines)
         rows.extend((a, b, text, f"Voice {who + 1}") for a, b, text in lines)
-    return sorted(rows, key=lambda row: (row[0], row[1]))
+    return sorted(rows, key=lambda row: (row[0], row[1])), max(languages, key=languages.get)

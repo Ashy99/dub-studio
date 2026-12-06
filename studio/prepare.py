@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import analysis, captions, speaker_hints
+from . import analysis, captions, handoffs, speaker_hints
 from .project import cue, library, project_dir, role, save, tool, uid
 
 
@@ -131,50 +131,6 @@ def read_captions(raw, kind):
     return list(captions.subtitles("\n\n".join(blocks), kind))
 
 
-def _captions_online(ydl, info, language):
-    choices = [info.get("subtitles") or {}, info.get("automatic_captions") or {}]
-    # Prefer the original language over a translated track unless requested.
-    languages = [language] if language != "auto" else [info.get("language")]
-    started = time.monotonic()
-    attempts = 0
-    for tracks in choices:
-        order = [
-            k
-            for lang in languages
-            if lang
-            for k in tracks
-            if k == lang or k == lang + "-orig"
-        ]
-        if language == "auto":
-            order += [k for k in tracks if k.endswith("-orig")] + [
-                k for k in tracks if k != "live_chat"
-            ]
-        else:
-            order += [k for k in tracks if k.startswith(language + "-")]
-        for lang in dict.fromkeys(order):
-            entries = tracks.get(lang, [])
-            for kind in ("json3", "vtt", "srt"):
-                sub = next(
-                    (x for x in entries if x.get("ext") == kind and x.get("url")), None
-                )
-                if sub is None:
-                    continue
-                if attempts >= 4 or time.monotonic() - started > 20:
-                    return [], None
-                attempts += 1
-                try:
-                    with ydl.urlopen(sub["url"]) as response:
-                        data = response.read(8_000_001)
-                    if len(data) > 8_000_000:
-                        continue
-                    rows = read_captions(data.decode("utf-8-sig"), kind)
-                    if rows:
-                        return rows, lang.split("-")[0]
-                except Exception:
-                    continue
-    return [], None
-
-
 _recent_metadata = {}
 _metadata_lock = threading.Lock()
 
@@ -184,6 +140,8 @@ def _youtube_options():
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
         "cachedir": False,
         "socket_timeout": 20,
         "retries": 2,
@@ -195,6 +153,13 @@ def _youtube_options():
     if shutil.which("node"):
         options["js_runtimes"] = {"node": {}}
     return options
+
+
+def _media_info(info):
+    # The extractor also advertises caption URLs. Only hand media metadata to
+    # the crop cache, download worker and its ffmpeg postprocessors.
+    return {k: v for k, v in info.items()
+            if k not in ("subtitles", "automatic_captions", "requested_subtitles")}
 
 
 def _check_finished(info):
@@ -248,7 +213,7 @@ def probe_source(source):
         with _metadata_lock:
             if key not in _recent_metadata and len(_recent_metadata) >= 4:
                 del _recent_metadata[next(iter(_recent_metadata))]
-            _recent_metadata[key] = (time.monotonic(), info)
+            _recent_metadata[key] = (time.monotonic(), _media_info(info))
     try:
         duration = float(duration)
         if not math.isfinite(duration) or duration < 0.1:
@@ -273,7 +238,7 @@ def take_metadata(key):
     return None
 
 
-def fetch_source(key, start, length, temp, language, report, *, metadata=None):
+def fetch_source(key, start, length, temp, report, *, metadata=None):
     from yt_dlp import YoutubeDL
     from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
     from yt_dlp.utils import DownloadError, download_range_func
@@ -281,19 +246,18 @@ def fetch_source(key, start, length, temp, language, report, *, metadata=None):
     opts = _youtube_options()
     opts["outtmpl"] = str(temp / "source.%(ext)s")
     url = f"https://www.youtube.com/watch?v={key}"
-    report("Reading YouTube video and captions…")
+    report("Reading YouTube video…")
     with ExitStack() as stack:
         # yt-dlp's section downloader chooses its backend before it has a
         # YoutubeDL instance. Mirror the CLI's per-job binary selection.
         location = FFmpegPostProcessor._ffmpeg_location
         stack.callback(location.reset, location.set(opts["ffmpeg_location"]))
         ydl = stack.enter_context(YoutubeDL(opts))
-        info = metadata or take_metadata(key) or ydl.extract_info(url, download=False)
+        info = _media_info(metadata or take_metadata(key) or ydl.extract_info(url, download=False))
         _check_finished(info)
         duration = float(info.get("duration") or 0)
         if duration and start >= duration:
             raise ValueError("The requested section starts after the video ends.")
-        rows, caption_language = _captions_online(ydl, info, language)
         delta = start
         if duration > max(60, length * 2):
             # Have the downloader seek the remote stream for long videos.
@@ -325,8 +289,6 @@ def fetch_source(key, start, length, temp, language, report, *, metadata=None):
         max(files, key=lambda p: p.stat().st_size),
         delta,
         info.get("title") or key,
-        rows,
-        caption_language or info.get("language"),
     )
 
 
@@ -398,7 +360,7 @@ def intersect(a, b, s, e):
     return max(0, min(b, e) - max(a, s))
 
 
-def assign(rows, segments, duration, draft=False, *, hints=()):
+def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=None, review_reasons=None):
     # Cluster identities are anonymous. Match clusters to names only when
     # timed, already-labelled lines provide consistent evidence.
     votes = defaultdict(Counter)
@@ -460,13 +422,15 @@ def assign(rows, segments, duration, draft=False, *, hints=()):
         for s, e, who in segments:
             if overlap := intersect(a, b, s, e):
                 scores[who] += overlap
-        lead = scores.most_common(1)[0][0] if scores else None
+        lead = (word_speakers or {}).get(i)
+        if lead is None and scores:
+            lead = scores.most_common(1)[0][0]
         name = label or (speaker(lead) if lead is not None else "Unassigned")
         detected = draft or (not label and lead not in names)
-        review = not label and lead is None
+        reason = "No speaker could be identified here." if not label and lead is None else ""
         if i in sample_lines:
             name, detected = sample_lines[i], False
-            review = False
+            reason = ""
         elif i in ambiguous_lines:
             name = label if stereo else "Unassigned"
             if not stereo:
@@ -480,8 +444,12 @@ def assign(rows, segments, duration, draft=False, *, hints=()):
                 unassigned_spans[slot].append((a, b))
                 if slot:
                     name = f"Unassigned {slot + 1}"
-            detected, review = True, True
-        line = cue(a, b, text, track(name, detected), review)
+            detected = True
+            reason = "The speaker samples disagree on this line."
+        reason = (review_reasons or {}).get(i, reason)
+        line = cue(a, b, text, track(name, detected), bool(reason))
+        if reason:
+            line["reviewReason"] = reason
         cues.append(line)
         if draft or not label:
             inferred.add(line["id"])
@@ -503,6 +471,7 @@ def assign(rows, segments, duration, draft=False, *, hints=()):
         for c in lines:
             if c["id"] in inferred:
                 c["review"] = True
+                c.setdefault("reviewReason", "Another voice overlaps this line.")
         filled = {c["role"] for c in lines}
         for who in sounding:
             if len(filled) >= len(sounding):
@@ -544,8 +513,11 @@ def assign(rows, segments, duration, draft=False, *, hints=()):
             if previous:
                 previous["end"] = round(b, 3)
                 previous["review"] = True
+                previous.setdefault("reviewReason", "Another voice overlaps the end of this line.")
             else:
-                cues.append(cue(round(a, 3), round(b, 3), "", lane, True))
+                marker = cue(round(a, 3), round(b, 3), "", lane, True)
+                marker["reviewReason"] = "A second voice is audible here. Check its words."
+                cues.append(marker)
     used = {c["role"] for c in cues}
     tracks = {k: v for k, v in tracks.items() if v["id"] in used}
     if not tracks:
@@ -580,12 +552,11 @@ def clip_request(options):
 
 
 def prepare_clip(options, directory, temp, report, metadata=None):
-    source, start, length, language = clip_request(options)
-    source_language = None
+    source, start, length, _ = clip_request(options)
     notes = []
-    mapping = {}
-    if "://" in source:
-        video_id = youtube_id(source)
+    raw, mapping = [], {}
+    video_id = youtube_id(source) if "://" in source else None
+    if video_id:
         local = cached_source(video_id)
         if local is not None:
             notes.append(
@@ -594,14 +565,15 @@ def prepare_clip(options, directory, temp, report, metadata=None):
     else:
         local = Path(source)
     if local is None:
-        video, seek, title, raw, source_language = fetch_source(
-            video_id, start, length, temp, language, report, metadata=metadata
+        video, seek, title = fetch_source(
+            video_id, start, length, temp, report, metadata=metadata
         )
     else:
         if not local.is_file():
             raise ValueError("Choose an existing local video.")
         video, seek, title = local, start, local.stem
-        raw, mapping = sidecars(local)
+        if video_id is None:
+            raw, mapping = sidecars(local)
     report("Cutting the video and synchronising audio…")
     info = json.loads(
         run(
@@ -732,11 +704,12 @@ def prepare_clip(options, directory, temp, report, metadata=None):
             "Choose a section containing at least 0.1 seconds of video."
         )
     return dict(title=title, duration=duration, raw=raw, mapping=mapping,
-                language=source_language, notes=notes)
+                notes=notes)
 
 
 def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None):
     before = time.monotonic()
+    mode = analysis.transcription_mode(options)
     source, start, length, language = clip_request(options)
     speaker_count = options.get("speakerCount")
     if speaker_count in (None, ""):
@@ -757,9 +730,14 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 media = json.loads((preview_dir / "media.json").read_bytes())
                 shutil.copyfile(preview_dir / "clip.mp4", directory / "clip.mp4")
             title, duration = media["title"], media["duration"]
-            raw = media["raw"]
-            mapping = {int(idx): name for idx, name in media["mapping"].items()}
-            notes, source_language = media["notes"], media["language"]
+            # A preview prepared by an earlier version can contain YouTube
+            # captions or a cached download's sidecar. Always transcribe links.
+            if "://" in source:
+                raw, mapping = [], {}
+            else:
+                raw = media["raw"]
+                mapping = {int(idx): name for idx, name in media["mapping"].items()}
+            notes, source_language = media["notes"], None
             if hints:
                 hints = speaker_hints.validate_hints(hints, duration)
             guide = directory / "guide.wav"
@@ -793,6 +771,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                         + str(exc)[:250]
                     )
             rows = named_rows(raw, mapping, start, duration)
+            word_times = [] if mode == "accurate" else None
             caption_source = "Timed captions" if rows else "Local Whisper"
             mono = temp / "voices-16k.wav"
             # The game can use an authored cast sheet directly, including any
@@ -816,13 +795,14 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 try:
                     from .duet import try_duet
 
-                    candidate = try_duet(guide, segments, language, temp, report)
+                    candidate, detected = try_duet(guide, segments, language, temp, report, mode=mode)
                     rows = [
                         (max(0, a), min(duration, b), text, name)
                         for a, b, text, name in candidate
                         if min(duration, b) - max(0, a) >= 0.06 and text.strip()
                     ]
                     if rows:
+                        source_language = detected
                         caption_source = "Local Whisper · stereo duet"
                 except Exception as exc:
                     notes.append(
@@ -832,21 +812,43 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
             if not rows:
                 try:
                     draft, detected = analysis.transcribe(
-                        mono, language, report, return_language=True
+                        mono, language, report, mode=mode, return_language=True, word_times=word_times
                     )
                     source_language = detected or source_language
                     rows = named_rows(draft, {}, 0, duration)
                     if not rows:
                         notes.append("No words were detected in this section.")
                 except Exception as exc:
+                    if mode == "accurate":
+                        raise RuntimeError(
+                            "More accurate transcription could not run Whisper medium. "
+                            "Check the model download or retry with Fast. " + str(exc)[:240]
+                        ) from exc
                     caption_source = "Unavailable"
                     notes.append("Transcription failed. " + str(exc)[:250])
+            word_speakers, review_reasons = {}, {}
+            if mode == "accurate":
+                possible_handoffs = handoffs.candidates(rows, segments)
+                windows = handoffs.decode_windows(possible_handoffs, duration)
+                if windows and caption_source == "Timed captions":
+                    try:
+                        report("Aligning words around speaker changes…")
+                        analysis.transcribe(mono, language, report, mode=mode,
+                                            word_times=word_times, windows=windows)
+                    except Exception as exc:
+                        notes.append("Could not align some speaker changes with Whisper medium. "
+                                     "The captions are available to review. " + str(exc)[:180])
+                rows, word_speakers, review_reasons = handoffs.split_rows(
+                    rows, possible_handoffs, word_times, segments
+                )
             roles, cues = assign(
                 rows,
                 segments,
                 duration,
                 draft=caption_source.startswith("Local Whisper"),
                 hints=hints,
+                word_speakers=word_speakers,
+                review_reasons=review_reasons,
             )
             report("Saving the timeline and waveforms…")
             peak_data = {
@@ -870,6 +872,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 notes=notes,
                 separated=separated,
                 captionSource=caption_source,
+                transcriptionMode=mode,
                 sourceStart=start,
                 prepSeconds=round(time.monotonic() - before, 2),
             )

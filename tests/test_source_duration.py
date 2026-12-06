@@ -47,8 +47,8 @@ class SourceDurationTests(unittest.TestCase):
             self.assertEqual((details["duration"], details["start"]), (420, 154))
             ydl.process_ie_result.assert_not_called()
             Path(folder, "source.mp4").touch()
-            _, seek, _, _, _ = prepare.fetch_source(
-                "abcde123456", 154, 90, Path(folder), "en", lambda _: None
+            _, seek, _ = prepare.fetch_source(
+                "abcde123456", 154, 90, Path(folder), lambda _: None
             )
             self.assertEqual(seek, 0)  # remote range starts at 154s in the original
             ydl.extract_info.assert_called_once()

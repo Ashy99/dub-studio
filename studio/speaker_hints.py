@@ -72,7 +72,7 @@ def _shared(a, b, start, end):
     return max(0, min(b, end) - max(a, start))
 
 
-def _dominant(start, end, segments, *, caption=False):
+def dominant_speaker(start, end, segments, *, caption=False):
     # Sample windows are deliberate. Subtitles can stay on screen through
     # pauses. Both need at least 80% agreement among the detected voices.
     spans = defaultdict(list)
@@ -94,7 +94,7 @@ def _dominant(start, end, segments, *, caption=False):
     return None, 0, len(scores) > 1
 
 
-def _spoken_windows(rows):
+def spoken_windows(rows):
     """Use line onsets for evidence in two-line rolling captions, preserving display times."""
     ordered = sorted(range(len(rows)), key=lambda i: rows[i][0])
     staggered = [
@@ -124,7 +124,7 @@ def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo):
     frame cannot identify which transcript belongs to which voice in mono audio.
     """
     if not draft:
-        rows = _spoken_windows(rows)
+        rows = spoken_windows(rows)
     canonical = {
         label.casefold(): label for _, _, _, label in rows if label and not draft
     }
@@ -162,7 +162,7 @@ def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo):
                 crowded.add(i)
             else:
                 direct[i].add(name)
-        who, weight, _ = _dominant(start, end, segments)
+        who, weight, _ = dominant_speaker(start, end, segments)
         if (
             who is not None
             and weight >= 0.5
@@ -193,7 +193,7 @@ def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo):
             lead = int(original.split()[1]) - 1
             mixed = False
         else:
-            lead, _, mixed = _dominant(a, b, segments, caption=True)
+            lead, _, mixed = dominant_speaker(a, b, segments, caption=True)
         mapped = names.get(lead)
         candidates = direct.get(i, set())
         if len(candidates) > 1 or (candidates and mixed):

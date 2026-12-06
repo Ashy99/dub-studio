@@ -229,3 +229,129 @@ class NamingFlowTests(unittest.TestCase):
             self.assertEqual(server.pending[key]["status"], "ready")
             self.assertNotIn("trackNameReview", load(key))
         self.assertEqual(self.installed.call_count, 2)
+
+    def test_naming_then_uncertain_lines_resumes_once_with_corrected_snapshot(self):
+        key = self.start(install=True, reviewTrackNames=True, reviewUncertainLines=True)
+        self.assertTrue(server.pending[key]["nameTracks"])
+        self.installed.assert_not_called()
+        naming_in_mixer = server.handle_api("track-names", {"project": key}, {})
+        self.assertFalse(any(naming_in_mixer[k] for k in ("pendingReview", "install", "canEditImport")))
+        (_, unknown, _) = load(key)["roles"]
+        names = {"job": key, "revision": 0, "assignments": {unknown["id"]: {"name": "Mara"}}}
+        for _ in range(2):
+            self.assertTrue(server.handle_api("confirm-track-names", names, {})["reviewLines"])
+        server.pending.clear()
+        (job,) = server.inventory()["jobs"]
+        self.assertTrue(job["reviewLines"])
+        info = server.handle_api("uncertain-lines", {"job": key}, {})
+        mixer = server.handle_api("uncertain-lines", {"project": key}, {})
+        self.assertEqual(mixer["lines"], info["lines"])
+        self.assertFalse(any(mixer[k] for k in ("pendingReview", "install", "canEditImport")))
+        self.assertEqual(server.handle_api("confirm-uncertain-lines",
+                                          {"project": key, "revision": mixer["revision"], "edits": {}}, {}),
+                         {"project": key})
+        self.assertTrue(server.inventory()["jobs"][0]["reviewLines"])
+        (line,) = info["lines"]
+        self.assertEqual((line["start"], line["end"], line["text"]), (5, 6, ""))
+        self.assertTrue(info["pendingReview"])
+        self.assertEqual(server.handle_api("install", {"id": key}, {}), {"job": key})
+        self.installed.assert_not_called()
+
+        edits = {"job": key, "revision": info["revision"],
+                 "edits": {line["id"]: {"text": "At dawn", "role": unknown["id"], "review": False}}}
+        for _ in range(2):
+            self.assertEqual(server.handle_api("confirm-uncertain-lines", edits, {}), {"job": key})
+        self.wait(key)
+        self.assertEqual(self.installed.call_count, 1)
+        encoded = self.installed.call_args.args[0]["cues"][-1]
+        self.assertEqual((encoded["start"], encoded["end"], encoded["text"], encoded["role"], encoded["review"]),
+                         (5, 6, "At dawn", unknown["id"], False))
+        self.assertNotIn("importReview", load(key))
+
+    def test_skip_cancel_clean_and_legacy_editor(self):
+        key = self.start(install=False, reviewUncertainLines=True, source="test.mp4")
+        server.pending.clear()
+        self.assertTrue(server.inventory()["jobs"][0]["reviewLines"])
+        self.assertEqual(server.cancel_import(key)["options"]["source"], "test.mp4")
+        self.assertNotIn("importReview", load(key))
+        # The cancelled draft still offers its original flagged cues in the editor.
+        editor = server.handle_api("uncertain-lines", {"project": key}, {})
+        self.assertFalse(editor["pendingReview"])
+        self.assertTrue(editor["lines"][0]["reviewReason"])
+        key = self.start(install=True, reviewUncertainLines=True)
+        server.handle_api("confirm-uncertain-lines", {"job": key, "revision": 0, "edits": {}}, {})
+        self.wait(key)
+        self.assertTrue(load(key)["cues"][-1]["review"])
+        clean = self.start(install=True, reviewUncertainLines=True, named_only=True)
+        self.assertTrue(server.pending[clean]["installed"])
+        self.assertEqual(self.installed.call_count, 2)
+
+    def test_edit_during_encoding_reopens_review_without_publishing_a_stale_map(self):
+        key = self.start(install=True, reviewUncertainLines=True)
+
+        @contextmanager
+        def edit_during_encoding(*args, **kwargs):
+            with self.in_process(*args, **kwargs) as staged:
+                edited = load(key)
+                edited["cues"][-1]["text"] = "Latest correction"
+                server.safe_save(edited)
+                yield staged
+
+        with (patch.object(server, "prepared_import", edit_during_encoding),
+              patch.object(server, "publish_game_result") as publish):
+            server.handle_api("confirm-uncertain-lines", {"job": key, "revision": 0, "edits": {}}, {})
+            self.wait(key)
+            publish.assert_not_called()
+        self.assertTrue(server.pending[key]["reviewLines"])
+        info = server.handle_api("uncertain-lines", {"job": key}, {})
+        self.assertEqual(info["lines"][0]["text"], "Latest correction")
+        server.handle_api("confirm-uncertain-lines", {"job": key, "revision": info["revision"]}, {})
+        self.wait(key)
+        self.assertTrue(server.pending[key]["installed"])
+
+    def test_worker_failure_keeps_confirmed_edits_and_allows_retry(self):
+        key = self.start(install=True, reviewUncertainLines=True)
+        (line,) = server.handle_api("uncertain-lines", {"job": key}, {})["lines"]
+        submit = {"job": key, "revision": 0, "edits": {line["id"]: {"text": "A reply", "review": False}}}
+        with (patch.object(server, "prepared_import", side_effect=OSError("media temporarily unavailable")),
+              self.assertLogs(server.log, "ERROR")):
+            server.handle_api("confirm-uncertain-lines", submit, {})
+            self.wait(key)
+        failed = server.pending[key]
+        self.assertTrue(failed["reviewLines"])
+        self.assertIn("media temporarily unavailable", failed["warnings"])
+        self.installed.assert_not_called()
+        info = server.handle_api("uncertain-lines", {"job": key}, {})
+        self.assertEqual(info["lines"], [])
+        server.handle_api("confirm-uncertain-lines", {"job": key, "revision": info["revision"]}, {})
+        self.wait(key)
+        self.assertEqual(self.installed.call_args.args[0]["cues"][-1]["text"], "A reply")
+
+    def test_editor_review_changes_only_flagged_lines_and_preserves_takes(self):
+        key = self.start(install=True, reviewTrackNames=True, reviewUncertainLines=True)
+        editor = server.handle_api("uncertain-lines", {"project": key}, {})
+        self.assertFalse(editor["pendingReview"])
+        project = load(key)
+        first, last = project["cues"][0], project["cues"][-1]
+        take = "take-" + "1" * 32 + ".wav"
+        (project_dir(key) / take).touch()
+        last.update(takes=[{"file": take, "offset": 0.1}], active=take, reviewReason="Overlap")
+        server.safe_save(project)
+
+        def submit(revision, edits):
+            return server.handle_api("confirm-uncertain-lines",
+                                     {"project": key, "revision": revision, "edits": edits}, {})
+        with self.assertRaisesRegex(ValueError, "changed"):
+            submit(editor["revision"], {last["id"]: {"text": "Old draft"}})
+        for invalid in ({first["id"]: {"text": "Overwrite"}}, {last["id"]: {"start": 0}},
+                        {last["id"]: {"role": "missing"}}, {last["id"]: {"review": "no"}}):
+            with self.assertRaises(ValueError):
+                submit(1, invalid)
+        self.assertEqual(submit(1, {last["id"]: {"role": first["role"], "text": "Echo", "review": False}}),
+                         {"project": key})
+        updated = load(key)
+        self.assertEqual(updated["cues"][-1]["takes"], last["takes"])
+        self.assertEqual(updated["cues"][-1]["active"], take)
+        self.assertEqual(updated["cues"][0], first)
+        self.assertTrue(server.inventory()["jobs"][0]["nameTracks"])
+        self.installed.assert_not_called()

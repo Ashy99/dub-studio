@@ -427,6 +427,8 @@ textarea {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+.transcription-fields { align-items: end; }
+#transcription-mode-help { margin: 0; }
 .field-triplet {
   display: grid;
   grid-template-columns: minmax(88px, 1.3fr) 1fr 1fr;
@@ -701,6 +703,8 @@ textarea {
   border: 2px solid var(--role);
   box-shadow: 0 0 0 1px #111525;
 }
+.timeline-scroll .track-head, .timeline-scroll .rail { user-select: none; cursor: grab; }
+.timeline-scroll.panning, .timeline-scroll.panning *,
 .moving-cue, .moving-cue * { cursor: grabbing !important; }
 .trimming-cue, .trimming-cue * { cursor: ew-resize !important; }
 .cue.cue-drag-source { opacity: .32; border-style: dashed; }
@@ -1175,6 +1179,31 @@ dialog.marking-speakers { width: min(680px, 94vw); }
   color: var(--lav);
   border-color: var(--lav);
 }
+.review-project {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.review-navigation, .review-audio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.review-navigation {
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+}
+#review-position {
+  margin-right: auto;
+  color: var(--muted);
+}
+.review-navigation button {
+  min-height: 30px;
+  width: 32px;
+  padding: 0;
+}
+#review-previous .ico { transform: rotate(180deg); }
+#review-time { font-variant-numeric: tabular-nums; }
+#review-reason { margin: 0; }
 input[type="range"] {
   cursor: pointer;
   height: 15px;

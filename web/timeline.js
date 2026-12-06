@@ -88,6 +88,67 @@ export class Timeline {
     const b = rail.getBoundingClientRect();
     return clamp((e.clientX - b.left) / b.width, 0, 1);
   }
+  sizeRails() {
+    const viewport = this.root.parentElement.clientWidth;
+    const track = parseFloat(getComputedStyle(this.root).getPropertyValue("--track")) || 157;
+    const width = Math.max(1, (viewport - track) * this.zoom);
+    this.root.style.width = width + track + "px";
+    return [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60].find(
+      step => this.host.project.duration / step <= width / 90,
+    ) || 60;
+  }
+  bindZoom(slider, fit) {
+    const scroller = this.root.parentElement;
+    let wheelZoom = 1, lastWheel = -Infinity, anchorX, frame = 0, wheelProject;
+    const apply = (value, x) => {
+      if (!this.host.project || this.host.recording || this.cancelGesture) return;
+      slider.value = String(value);
+      const next = slider.valueAsNumber;
+      if (next === this.zoom) return;
+      const rail = this.root.querySelector(".ruler .rail");
+      const before = rail.getBoundingClientRect();
+      // The left column stays pinned above the moving rails.
+      const anchor = x == null ? null : Math.max(x, rail.previousElementSibling.getBoundingClientRect().right);
+      const fraction = anchor == null ? 0 : clamp((anchor - before.left) / before.width, 0, 1);
+      this.zoom = next;
+      if (this.sizeRails() !== this.tickGap) this.render();
+      else this.updatePin();
+      if (anchor != null) {
+        const after = this.root.querySelector(".ruler .rail").getBoundingClientRect();
+        scroller.scrollLeft += after.left + fraction * after.width - anchor;
+      }
+    };
+    const fromControl = value => {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      lastWheel = -Infinity;
+      apply(value);
+    };
+    slider.oninput = () => fromControl(slider.valueAsNumber);
+    slider.addEventListener("keydown", event => {
+      const steps = {ArrowLeft: -.25, ArrowDown: -.25, ArrowRight: .25, ArrowUp: .25};
+      if (!Object.hasOwn(steps, event.key)) return;
+      event.preventDefault();
+      fromControl(slider.valueAsNumber + steps[event.key]);
+    });
+    fit.onclick = () => fromControl(slider.min);
+    scroller.addEventListener("wheel", event => {
+      if (!event.ctrlKey || !this.host.project) return;
+      event.preventDefault();
+      if (!event.deltaY || this.host.recording || this.cancelGesture) return;
+      if (wheelProject !== this.host.project || event.timeStamp - lastWheel > 300) wheelZoom = this.zoom;
+      wheelProject = this.host.project;
+      lastWheel = event.timeStamp;
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 :
+        event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? scroller.clientHeight : 1;
+      wheelZoom = clamp(wheelZoom * Math.exp(-event.deltaY * unit / 360), +slider.min, +slider.max);
+      anchorX = event.clientX;
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (this.host.project === wheelProject) apply(wheelZoom, anchorX);
+      });
+    }, {passive: false});
+  }
   render() {
     this.cancelGesture?.();
     const p = this.host.project;
@@ -97,17 +158,7 @@ export class Timeline {
         '<div class="track-head" style="padding:20px">No clip open</div>';
       return;
     }
-    const viewport = this.root.parentElement.clientWidth,
-      track =
-        parseFloat(getComputedStyle(this.root).getPropertyValue("--track")) ||
-        157;
-    const width = Math.max(1, (viewport - track) * this.zoom);
-    this.root.style.width = width + track + "px";
-    const ticksTarget = width / 90;
-    const gap =
-      [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60].find(
-        (s) => p.duration / s <= ticksTarget,
-      ) || 60;
+    const gap = this.tickGap = this.sizeRails();
     let labels = "",
       grid = "";
     for (let s = 0; s < p.duration - 0.001; s += gap) {
@@ -296,14 +347,53 @@ export class Timeline {
     this.root.addEventListener("pointerdown", (e) => {
       const rail = e.target.closest(".rail"),
         p = this.host.project;
-      if (!rail || !p || !e.isPrimary || e.button !== 0 || this.host.recording || this.cancelGesture) return;
+      if (!p || !e.isPrimary || e.button !== 0 || this.host.recording || this.cancelGesture) return;
       const el = e.target.closest("[data-cue]");
-      if (!el) {
-        this.host.seek(this.railPercent(e, rail) * p.duration);
-        return;
-      }
-      this.startGesture(e, el, rail, p);
+      if (el && rail) this.startGesture(e, el, rail, p);
+      else if ((rail || e.target.closest(".track-head")) && !e.target.closest("button"))
+        this.pan(e, rail, p);
     });
+  }
+
+  pan(down, rail, project) {
+    const root = this.root, scroller = root.parentElement, pointer = down.pointerId;
+    const left = scroller.scrollLeft, top = scroller.scrollTop;
+    const events = new AbortController(), listen = {signal: events.signal};
+    let dragging = false;
+    const move = event => {
+      if (event.pointerId !== pointer) return;
+      const dx = event.clientX - down.clientX, dy = event.clientY - down.clientY;
+      if (!dragging && Math.hypot(dx, dy) < 4) return;
+      dragging = true;
+      if (down.pointerType !== "touch") {
+        scroller.classList.add("panning");
+        scroller.scrollTo(left - dx, top - dy);
+      }
+    };
+    const finish = () => {
+      events.abort();
+      this.cancelGesture = null;
+      scroller.classList.remove("panning");
+      if (root.hasPointerCapture(pointer)) root.releasePointerCapture(pointer);
+    };
+    this.cancelGesture = finish;
+    scroller.focus({preventScroll: true});
+    root.setPointerCapture(pointer);
+    root.addEventListener("pointermove", move, listen);
+    root.addEventListener("pointerup", event => {
+      if (event.pointerId !== pointer) return;
+      move(event);
+      finish();
+      if (!dragging && rail && this.host.project === project && !this.host.recording)
+        this.host.seek(this.railPercent(down, rail) * project.duration);
+    }, listen);
+    const cancel = event => { if (event.pointerId === pointer) finish(); };
+    root.addEventListener("pointercancel", cancel, listen);
+    root.addEventListener("lostpointercapture", cancel, listen);
+    window.addEventListener("blur", finish, listen);
+    window.addEventListener("keydown", event => {
+      if (event.key === "Escape") finish();
+    }, listen);
   }
 
   startGesture(down, el, rail, project) {

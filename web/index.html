@@ -141,12 +141,13 @@
               min="1"
               max="10"
               value="1"
-              step=".25" /></label
+              step=".01" /></label
           ><button id="fit" class="subtle" title="Fit timeline to window">
             Fit
           </button>
         </div>
-        <div class="timeline-scroll" id="timeline-scroll" tabindex="0" aria-label="Timeline tracks">
+        <div class="timeline-scroll" id="timeline-scroll" tabindex="0" aria-label="Timeline tracks"
+          title="Left-drag empty space to pan. Ctrl+wheel to zoom.">
           <div class="sequence" id="sequence"></div>
         </div>
       </section>
@@ -158,7 +159,7 @@
         >
       </footer>
     </main>
-    <dialog id="dialog">
+    <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="dialog-head">
         <h2 id="dialog-title"></h2>
         <button class="icon" id="close-dialog" aria-label="Close">

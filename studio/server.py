@@ -19,10 +19,12 @@ import webbrowser
 from functools import lru_cache
 from .import_worker import ImportCancelled, prepared_import
 from . import speaker_preview
+from .analysis import transcription_mode
 
 from .project import (
     ROOT,
     APP,
+    apply_line_edits,
     apply_track_names,
     apply_voice_cast,
     library,
@@ -31,6 +33,7 @@ from .project import (
     role,
     save,
     uid,
+    uncertain_lines,
     unnamed_tracks,
 )
 
@@ -103,16 +106,17 @@ def cancel_import(key):
     with lock:
         current = pending.get(key, {})
         request = import_requests.get(key)
-        # Name review survives a restart. An older draft may have no source
-        # settings, but can still finish through the regular naming flow.
-        if request is None and (not current or current.get("nameTracks")):
+        # Pending import reviews survive a restart, including the source settings.
+        awaiting_review = current.get("nameTracks") or current.get("reviewLines")
+        if request is None and (not current or awaiting_review):
             try:
                 project = load(key)
             except FileNotFoundError:
                 project = {}
-            review = project.get("trackNameReview")
+            review = saved_review(project)
             if review and "options" in review:
-                current = pending.setdefault(key, track_review_job(project, review))
+                current = pending.setdefault(key, review_job(project, review))
+                awaiting_review = True
                 request = import_requests[key] = ImportRequest(
                     review["options"], saved_draft=True
                 )
@@ -120,14 +124,15 @@ def cancel_import(key):
             raise ValueError(
                 "This import has already finished. Check its result in the queue."
             )
-        if current.get("canCancel") or current.get("nameTracks"):
+        if current.get("canCancel") or awaiting_review:
             if request.saved_draft:
-                clear_track_review(key)
+                clear_import_review(key)
             request.stop.set()
             stopping = current["status"] == "working"
             if request.preview and not stopping:
                 request.preview.stop.set()
             current.pop("nameTracks", None)
+            current.pop("reviewLines", None)
             current.update(
                 status="cancelling" if stopping else "cancelled",
                 message="Stopping this import…" if stopping else "Import cancelled.",
@@ -181,6 +186,17 @@ def job(fn, title, *, key=None, before_queue=None, import_request=None):
         except Exception as e:
             log.exception("Media job failed")
             result = {"status": "failed", "message": str(e)[-1400:] or type(e).__name__}
+            if import_request and import_request.saved_draft:
+                try:
+                    draft = load(key)
+                    if review := saved_review(draft):
+                        result = {
+                            **review_job(draft, review),
+                            "warnings": [*review["warnings"], result["message"]],
+                            "reviewSubmitted": None,
+                        }
+                except (OSError, ValueError, KeyError):
+                    pass  # Keep the original failure if the draft is unavailable.
         with lock:
             if import_request:
                 if import_request.preview:
@@ -221,7 +237,29 @@ def open_demo():
 @lru_cache(maxsize=256)
 def project_summary(file, modified_ns):
     p = json.loads(file.read_text(encoding="utf8"))
-    return {k: p[k] for k in ("id", "title", "duration", "trackNameReview") if k in p}
+    return {k: p[k] for k in ("id", "title", "duration", "importReview", "trackNameReview") if k in p}
+
+
+def preferred_transcription_mode():
+    try:
+        mode = (APP / "transcription-mode.txt").read_text(encoding="ascii").strip()
+        return transcription_mode({"transcriptionMode": mode})
+    except (OSError, ValueError):
+        return "fast"
+
+
+def remember_transcription_mode(mode):
+    target = APP / "transcription-mode.txt"
+    temp = APP / (".transcription-mode-" + uid() + ".tmp")
+    try:
+        APP.mkdir(parents=True, exist_ok=True)
+        try:
+            temp.write_text(mode, encoding="ascii")
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+    except OSError:
+        log.warning("Could not remember the transcription mode.", exc_info=True)
 
 
 def inventory():
@@ -236,9 +274,11 @@ def inventory():
             continue
         try:
             p = project_summary(file, file.stat().st_mtime_ns).copy()
-            review = p.pop("trackNameReview", None)
+            review = saved_review(p)
             if review:
-                reviews[p["id"]] = track_review_job(p, review)
+                reviews[p["id"]] = review_job(p, review)
+            p.pop("trackNameReview", None)
+            p.pop("importReview", None)
             projects.append(p)
         except (OSError, KeyError, ValueError):
             continue
@@ -248,11 +288,12 @@ def inventory():
             {
                 k: v
                 for k, v in pending.items()
-                if not v.get("nameTracks") or k in reviews
+                if not (v.get("nameTracks") or v.get("reviewLines")) or k in reviews
             }
         )
         jobs = copy.deepcopy(list(reviews.values()))
-    return dict(projects=projects, jobs=jobs, folder=str(root))
+    return dict(projects=projects, jobs=jobs, folder=str(root),
+                transcriptionMode=preferred_transcription_mode())
 
 
 def safe_save(p):
@@ -302,6 +343,7 @@ def name_draft_voices(project, cast, report):
         if cue["role"] != target["id"]:
             cue["role"] = target["id"]
             cue["review"] = True
+            cue.setdefault("reviewReason", "Codex suggested a character for this line.")
             changed = True
     if changed:
         project["revision"] = prior_revision
@@ -377,17 +419,24 @@ def install_project(
         }
 
 
-def track_review_job(project, review):
+def saved_review(project):
+    # Projects prepared before line review stored their naming step under this key.
+    return project.get("importReview") or project.get("trackNameReview")
+
+
+def review_job(project, review):
+    lines = review.get("step") == "lines"
     result = {
         "id": project["id"],
         "project": project["id"],
         "title": project["title"],
         "status": "attention",
-        "nameTracks": True,
+        "reviewLines" if lines else "nameTracks": True,
         "canEdit": "options" in review,
         "install": review["install"],
         "warnings": review["warnings"],
-        "message": f"Name the unidentified tracks in {project['title']}.",
+        "message": (f"Review the uncertain lines in {project['title']}." if lines
+                    else f"Name the unidentified tracks in {project['title']}."),
     }
     if "options" in review:
         result["sourceLabel"] = project["title"]
@@ -409,6 +458,18 @@ def finish_import(project, install, warnings, report):
 
 def wants_track_review(project, options):
     return options.get("reviewTrackNames") is True and bool(unnamed_tracks(project))
+
+
+def wants_line_review(project, options):
+    return options.get("reviewUncertainLines") is True and any(c.get("review") for c in project["cues"])
+
+
+def first_review(project, options):
+    if wants_track_review(project, options):
+        return "names"
+    if wants_line_review(project, options):
+        return "lines"
+    return None
 
 
 def publish_game_result(result, game_stage, warnings):
@@ -439,6 +500,7 @@ def begin_publication(key, request):
 
 
 def prepare_job(data):
+    mode = transcription_mode(data)
     key = uid()
     data = copy.deepcopy(data)
     preview_id = data.pop("speakerPreview", None)
@@ -457,80 +519,105 @@ def prepare_job(data):
                 begin_publication(key, request)
                 directory.rename(project_dir(key))
                 project = load(key)
-                if wants_track_review(project, data):
+                if step := first_review(project, data):
                     review = {
+                        "step": step,
                         "install": install,
                         "warnings": warnings,
                         "options": request.options,
                     }
-                    project["trackNameReview"] = review
+                    project["importReview"] = review
                     save(project)
-                    return track_review_job(project, review)
+                    return review_job(project, review)
                 if not install:
                     return finish_import(project, False, warnings, report)
                 return publish_game_result(result, game_stage, warnings)
 
     try:
-        return job(run, "Creating a playable map" if install else "Preparing clip",
-                   key=key, import_request=request)
+        with lock:
+            result = job(run, "Creating a playable map" if install else "Preparing clip",
+                         key=key, import_request=request)
+            if "transcriptionMode" in data:
+                remember_transcription_mode(mode)
+            return result
     except Exception:
         if request.preview:
             speaker_preview.unclaim(request.preview)
         raise
 
 
-def clear_track_review(key):
+def clear_import_review(key):
     # Preserve changes made in the editor since the import started.
     latest = load(key)
-    if latest.pop("trackNameReview", None) is not None:
+    if saved_review(latest):
+        latest.pop("trackNameReview", None)
+        latest.pop("importReview", None)
         save(latest)
 
 
-def track_names_action(route, data):
+def review_action(route, data):
+    lines = route.endswith("uncertain-lines")
+    step = "lines" if lines else "names"
+    confirm = route.startswith("confirm-")
     with lock:
         from_editor = "project" in data
         key = data["project"] if from_editor else data["job"]
         current = pending.get(key, {})
-        if not from_editor and current.get("namesConfirmed"):
-            if route == "confirm-track-names":
+        if not from_editor and current.get("reviewSubmitted") == step:
+            if confirm:
                 return {"job": key}
-            raise ValueError("This naming step has already been submitted.")
+            raise ValueError("This review step has already been submitted.")
         project = load(key)
-        review = project.get("trackNameReview")
-        if from_editor and current.get("status") in BUSY_STATUSES:
-            raise ValueError(
-                "Wait for the current import to finish before assigning voices."
-            )
+        review = saved_review(project)
+        if current.get("status") in BUSY_STATUSES:
+            raise ValueError("Wait for the current import to finish before reviewing this project.")
+        if review and review.get("step", "names") != step:
+            if not from_editor and step == "names" and confirm:
+                # The first submission already advanced this import to line review.
+                return {"job": key, "reviewLines": True}
+            review = None
         if not review and not from_editor:
-            raise ValueError("This project has no pending naming step.")
+            raise ValueError("This project has no pending review of this kind.")
         revision = project.get("revision", 0)
-        if route == "track-names":
+        if not confirm:
+            pending_review = bool(review) and not from_editor
             return {
                 "project": key,
                 "title": project["title"],
-                "install": bool(review and review["install"]),
-                "pendingReview": bool(review),
-                "canEditImport": bool(review and "options" in review),
+                "install": pending_review and review["install"],
+                "pendingReview": pending_review,
+                "canEditImport": pending_review and "options" in review,
                 "revision": revision,
-                "tracks": unnamed_tracks(project),
+                **({"lines": uncertain_lines(project)} if lines else {"tracks": unnamed_tracks(project)}),
                 "cast": [
                     {"id": r["id"], "name": r["name"]}
                     for r in project["roles"]
-                    if r.get("detectedName") != r["name"]
+                    if lines or r.get("detectedName") != r["name"]
                 ],
             }
         if data.get("revision") != revision:
-            raise ValueError("This project changed. Reopen Name tracks to continue.")
-        if "assignments" in data:
+            raise ValueError("This project changed. Reopen the review to continue.")
+        if lines:
+            changed = apply_line_edits(project, data.get("edits", {}))
+        elif "assignments" in data:
             changed = apply_voice_cast(project, data["assignments"])
         else:
             changed = apply_track_names(project, data.get("names", {}))
         if changed:
             project["revision"] = revision + 1
-        if not review:
+        # Only a submission targeting the import job can advance its workflow.
+        if not review or from_editor:
             if changed:
                 save(project)
             return {"project": key}
+
+        if step == "names" and wants_line_review(project, review.get("options", {})):
+            review["step"] = "lines"
+            project.pop("trackNameReview", None)
+            project["importReview"] = review
+            save(project)
+            pending[key] = review_job(project, review)
+            return {"job": key, "reviewLines": True}
 
         request = (
             ImportRequest(review["options"], saved_draft=True)
@@ -545,10 +632,15 @@ def track_names_action(route, data):
                 ) as staged:
                     with lock:
                         begin_publication(key, request)
+                        latest = load(key)
+                        if latest.get("revision", 0) != project.get("revision", 0):
+                            # The user edited the draft while game media was encoding.
+                            # Discard the staged result and let them confirm the current lines.
+                            return {**review_job(latest, review), "reviewSubmitted": None}
                         result = publish_game_result(
                             staged[2], staged[3], review["warnings"]
                         )
-                        clear_track_review(key)
+                        clear_import_review(key)
                         return result
             # Older drafts carry naming and installation data but no import settings.
             result = finish_import(
@@ -557,11 +649,11 @@ def track_names_action(route, data):
             with lock:
                 if request:
                     begin_publication(key, request)
-                clear_track_review(key)
+                clear_import_review(key)
             return result
 
-        # Save accepted names before the encoder starts. If the process stops
-        # mid-install the persisted naming step allows a retry from this draft.
+        # Keep the step on disk until the encoder publishes. A restart can retry
+        # the saved edits without redoing preparation.
         result = job(
             resume,
             f"Finishing {project['title']}",
@@ -569,7 +661,7 @@ def track_names_action(route, data):
             before_queue=lambda: save(project),
             import_request=request,
         )
-        pending[key]["namesConfirmed"] = True
+        pending[key]["reviewSubmitted"] = step
         return result
 
 
@@ -605,11 +697,14 @@ def handle_api(route, data, query):
         return prepare_job(data)
     if route == "cancel-import":
         return cancel_import(data["job"])
-    if route in ("track-names", "confirm-track-names"):
-        return track_names_action(route, data)
+    if route in ("track-names", "confirm-track-names", "uncertain-lines", "confirm-uncertain-lines"):
+        return review_action(route, data)
     if route in ("game-cast", "install"):
         with lock:
             project = load(data["id"])
+            review = saved_review(project)
+            if route == "install" and review and review.get("options", {}).get("reviewUncertainLines"):
+                return {"job": project["id"]}
         if route == "game-cast":
             from .game_cast import preflight
 

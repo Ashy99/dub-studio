@@ -4,13 +4,14 @@ import { StudioAudio } from "./audio.js";
 import { cropStep, cropTime, timeInput } from "./crop.js";
 import { speakerMarkerStep } from "./speaker-markers.js";
 import { bindTimelineMenu } from "./timeline-menu.js";
+import { showLineReview } from "./line-review.js";
 mountIcons();
 const $ = (id) => document.getElementById(id),
   uid = () => crypto.randomUUID().replaceAll("-", "");
 const content = $("dialog-content"),
   dialog = $("dialog");
 let dialogType = "",
-  followNameJob = null,
+  followReviewJob = null,
   trackPreview = null,
   view = "line",
   library = { projects: [], jobs: [] },
@@ -107,7 +108,7 @@ async function api(path, data, raw = false) {
 }
 function modal(type, title, html) {
   stopTrackPreview();
-  if (type !== "jobs") followNameJob = null;
+  if (type !== "jobs") followReviewJob = null;
   dialogType = type;
   $("dialog-title").textContent = title;
   content.innerHTML = html;
@@ -121,7 +122,7 @@ $("close-dialog").onclick = closeModal;
 dialog.addEventListener("close", () => {
   if (dialog.open) return;
   stopTrackPreview();
-  followNameJob = null;
+  followReviewJob = null;
   dialogType = "";
 });
 dialog.onclick = (e) => {
@@ -183,14 +184,17 @@ function snapshot() {
     selectionAnchor,
   });
 }
+function rememberUndo(before) {
+  undo.push(before);
+  if (undo.length > 60) undo.shift();
+  redo = [];
+}
 function change(fn) {
   if (!p || recordingBusy) return;
   const before = snapshot();
   fn(p);
   if (snapshot() !== before) {
-    undo.push(before);
-    if (undo.length > 60) undo.shift();
-    redo = [];
+    rememberUndo(before);
     markChanged();
   }
   audio.project = p;
@@ -574,9 +578,7 @@ function inspector() {
   let textEntryStarted = false;
   $("cue-text").oninput = (e) => {
     if (!textEntryStarted) {
-      undo.push(snapshot());
-      if (undo.length > 60) undo.shift();
-      redo = [];
+      rememberUndo(snapshot());
       textEntryStarted = true;
     }
     c.text = e.target.value;
@@ -642,6 +644,7 @@ function inspector() {
       el.disabled = true;
 }
 function renderMixer(body) {
+  const flagged = p.cues.filter(c => c.review).length;
   const volume = (value, key, id = "") =>
     '<input type="range" aria-label="' +
     esc(key) +
@@ -684,6 +687,7 @@ function renderMixer(body) {
     icon("plus") +
     'Track</button>' + (p.roles.some((r) => r.detectedName === r.name && p.cues.some((c) => c.role === r.id && c.text.trim()))
       ? '<button id="assign-voices">Assign voices…</button>' : '') + '</div>' +
+    (flagged ? '<button id="mix-review-lines">Review uncertain lines (' + flagged + ')</button>' : '') +
     '<details id="mixer-advanced"><summary>Advanced tools</summary><button id="cast">' +
     icon("spark") + 'Suggest cast with Codex</button></details>' +
     (p.notes || []).map((n) => '<p class="hint">' + esc(n) + "</p>").join("");
@@ -713,6 +717,7 @@ function renderMixer(body) {
   });
   $("mix-add").onclick = () => newRole();
   if ($("assign-voices")) $("assign-voices").onclick = handle(() => reviewTrackNames(p.id, true));
+  if (flagged) $("mix-review-lines").onclick = handle(() => reviewUncertainLines(p.id, true));
   $("cast").onclick = castDialog;
 }
 function position() {
@@ -823,15 +828,7 @@ $("mix-tab").onclick = () => {
   view = "mix";
   inspector();
 };
-$("zoom").oninput = (e) => {
-  timeline.zoom = +e.target.value;
-  timeline.render();
-};
-$("fit").onclick = () => {
-  timeline.zoom = 1;
-  $("zoom").value = "1";
-  timeline.render();
-};
+timeline.bindZoom($("zoom"), $("fit"));
 new ResizeObserver(() => timeline.render()).observe($("timeline-scroll"));
 document.addEventListener("keydown", (e) => {
   if (
@@ -1116,17 +1113,20 @@ function linkStart(value) {
     return 0;
   }
 }
+function helpButton(label, help, hint) {
+  return '<button type="button" class="option-help" aria-label="Help for ' + esc(label) + '" title="' +
+    esc(help) + '" aria-expanded="false" aria-controls="' + hint + '"><span aria-hidden="true">?</span></button>';
+}
 function importOption(id, label, help, checked = false) {
   const hint = id + "-help";
   return '<div class="import-option"><div class="import-option-heading">' +
     '<label class="check" title="' + esc(help) + '"><input type="checkbox" id="' + id +
     '" aria-describedby="' + hint + '"' + (checked ? ' checked' : '') + '>' + esc(label) + '</label>' +
-    '<button type="button" class="option-help" aria-label="Help for ' + esc(label) + '" title="' +
-    esc(help) + '" aria-expanded="false" aria-controls="' + hint + '"><span aria-hidden="true">?</span></button>' +
-    '</div><p class="hint option-explanation" id="' + hint + '" hidden>' + esc(help) + '</p></div>';
+    helpButton(label, help, hint) + '</div><p class="hint option-explanation" id="' + hint + '" hidden>' + esc(help) + '</p></div>';
 }
 function addDialog(previous = null) {
   let markedRange = previous;
+  const modeHelp = "Both modes transcribe YouTube audio on this PC. Fast considers fewer possible wordings to save time. More accurate uses Whisper Medium (about 1.5 GB on first download) and checks word timing at speaker changes when speaker detection is on.";
   modal(
     "add",
     previous ? "Edit import settings" : "Add a clip",
@@ -1134,14 +1134,19 @@ function addDialog(previous = null) {
       icon("folder") +
       "Browse</button></div></label>" +
       '<div class="field-pair"><label class="field">Start time<input id="start" placeholder="0:00"></label><label class="field">Clip length (up to 2:30)<input id="clip-length" value="2:30" required></label></div>' +
-      '<label class="field">Caption language<select id="language"><option value="en">English</option><option value="auto">Detect automatically</option></select></label>' +
+      '<div class="field-pair transcription-fields"><label class="field">Spoken language<select id="language"><option value="en">English</option><option value="auto">Detect automatically</option></select></label>' +
+      '<div class="field"><div class="import-option-heading"><label for="transcription-mode">Transcription mode</label>' +
+      helpButton("transcription mode", modeHelp, "transcription-mode-help") + '</div>' +
+      '<select id="transcription-mode" aria-describedby="transcription-mode-help"><option value="fast">Fast</option><option value="accurate">More accurate (slower)</option></select></div></div>' +
+      '<p class="hint" id="transcription-mode-help" hidden>' + esc(modeHelp) + '</p>' +
       '<div class="import-options">' +
       importOption("separate", "Separate guide vocals from backing", "Keep the music and effects playing when the original voices are muted for dubbing. Separation takes extra processing time.", true) +
-      importOption("identify", "Detect speakers and overlapping voices", "Use the audio on this PC to group lines by voice and find places where people speak together. Caption-provided character names carry over.", true) +
+      importOption("identify", "Detect speakers and overlapping voices", "Use the audio on this PC to group lines by voice and find places where people speak together. Names in subtitle files supplied with local videos carry over.", true) +
       '<div id="speaker-settings"><label class="field speaker-count">Number of speakers<input id="speaker-count" type="number" min="1" max="8" step="1" placeholder="Auto" aria-describedby="speaker-count-hint"></label>' +
       '<p id="speaker-count-hint" class="hint">Enter 1–8 if you know how many people speak.</p></div>' +
       importOption("mark-speakers", "Mark speakers on video", "Pause the cropped clip and draw a box around a character while they speak. Name the character and set an example time range to help Studio assign their lines.") +
       importOption("review-track-names", "Name unidentified tracks", "Before finishing, listen to an example from each unidentified voice. Pick its character from the cast or add a character once and reuse it.") +
+      importOption("review-uncertain-lines", "Review uncertain lines", "Pause before finishing if a speaker or line needs checking. Listen, correct the words or character, or continue with the line flagged.") +
       '</div><details id="import-advanced"><summary>Advanced tools</summary><div class="advanced-options">' +
       importOption("name-voices", "Suggest character names with Codex", "For playable maps, send the timed transcript and your cast hints to your signed-in Codex plan. Codex suggests who says each line. The audio stays on this PC.") +
       '<div id="cast-context" hidden><label class="field">Cast or scene description<input id="cast-hint" maxlength="2000" placeholder="Optional, e.g. Mara calls Kit on the radio"></label>' +
@@ -1150,6 +1155,14 @@ function addDialog(previous = null) {
       icon("plus") +
       'Create playable map</button><button type="submit" id="studio-only" class="subtle">Prepare for Studio only</button></div></form>',
   );
+  const mode = $("transcription-mode"), reviewLines = $("review-uncertain-lines");
+  mode.value = (previous ? previous.transcriptionMode : library.transcriptionMode) || "fast";
+  reviewLines.checked = previous?.reviewUncertainLines ?? (mode.value === "accurate");
+  let customReviewChoice = previous?.reviewUncertainLines !== undefined;
+  reviewLines.onchange = () => { customReviewChoice = true; };
+  mode.onchange = () => {
+    if (!customReviewChoice) reviewLines.checked = mode.value === "accurate";
+  };
   $("source").oninput = () => {
     $("start").placeholder = timeLabel(linkStart($("source").value), false);
   };
@@ -1224,16 +1237,18 @@ function addDialog(previous = null) {
       identify: $("identify").checked,
       speakerCount: $("identify").checked && $("speaker-count").value ? Number($("speaker-count").value) : null,
       language: $("language").value,
+      transcriptionMode: mode.value,
       install,
       reviewTrackNames: $("review-track-names").checked,
+      reviewUncertainLines: $("review-uncertain-lines").checked,
       nameVoices: install && $("name-voices").checked,
       cast: install && $("name-voices").checked ? $("cast-hint").value.trim() : "",
     };
     const submit = async (options) => {
       const result = await api("prepare", options);
-      if (options.reviewTrackNames && form.isConnected && dialog.open) {
+      if ((options.reviewTrackNames || options.reviewUncertainLines) && form.isConnected && dialog.open) {
         jobsDialog();
-        followNameJob = result.job;
+        followReviewJob = result.job;
       } else if (form.isConnected && dialog.open) closeModal();
       status(install ? "Creating your playable map in the background." : "Preparing the next clip in the background.");
       await poll();
@@ -1291,17 +1306,21 @@ const statusNames = {
 };
 const importRequests = new Set();
 function jobActions(job) {
-  const needsNames = job.nameTracks && job.status === "attention";
-  const nameTracks = '<button data-name-tracks="' + esc(job.id) + '"' +
-    (importRequests.has(job.id) ? " disabled" : "") + '>Name tracks</button>';
+  let reviewButton = "";
+  if (job.status === "attention" && (job.nameTracks || job.reviewLines)) {
+    const action = job.nameTracks ? "data-name-tracks" : "data-review-lines";
+    reviewButton = '<button ' + action + '="' + esc(job.id) + '"' +
+      (importRequests.has(job.id) ? " disabled" : "") + '>' +
+      (job.nameTracks ? "Name tracks" : "Review lines") + '</button>';
+  }
   if (job.canCancel || job.canEdit) {
     const attrs = ' data-job="' + esc(job.id) + '"' + (importRequests.has(job.id) ? " disabled" : "");
-    return '<div class="job-actions">' + (needsNames ? nameTracks : "") +
-      '<button data-import-action="edit"' + (needsNames ? ' class="subtle"' : "") + attrs + '>' +
+    return '<div class="job-actions">' + reviewButton +
+      '<button data-import-action="edit"' + (reviewButton ? ' class="subtle"' : "") + attrs + '>' +
       (job.canCancel ? "Cancel and edit" : "Edit settings") + '</button>' +
       (job.canCancel ? '<button class="subtle" data-import-action="cancel"' + attrs + '>Cancel</button>' : "") + '</div>';
   }
-  if (needsNames) return nameTracks;
+  if (reviewButton) return reviewButton;
   if (job.mapCast || job.retryInstall)
     return '<div class="job-actions"><button data-install="' + esc(job.project) + '">' + (job.mapCast ? "Choose cast" : "Retry install") + '</button><button class="subtle" data-open="' + esc(job.project) + '">Open draft</button></div>';
   if (job.project && (job.status === "ready" || job.status === "attention"))
@@ -1328,7 +1347,7 @@ async function cancelImport(button) {
   importRequests.add(job);
   const rowButtons = button.closest(".job-row").querySelectorAll("button");
   rowButtons.forEach(b => { b.disabled = true; });
-  if (followNameJob === job) followNameJob = null;
+  if (followReviewJob === job) followReviewJob = null;
   try {
     const { options } = await api("cancel-import", { job });
     if (importAction === "edit" && list.isConnected && dialog.open) addDialog(options);
@@ -1346,6 +1365,8 @@ function bindOpen() {
   content
     .querySelectorAll("[data-name-tracks]")
     .forEach((el) => (el.onclick = handle(() => reviewTrackNames(el.dataset.nameTracks))));
+  content.querySelectorAll("[data-review-lines]")
+    .forEach(el => { el.onclick = handle(() => reviewUncertainLines(el.dataset.reviewLines)); });
   content
     .querySelectorAll("[data-install]")
     .forEach((el) => (el.onclick = handle(() => installDraft(el.dataset.install))));
@@ -1379,9 +1400,9 @@ async function poll() {
       (j) => ["ready", "failed", "attention"].includes(j.status),
     );
   $("jobs").hidden = !library.jobs.length;
-  const naming = ready.filter((j) => j.status === "attention" && j.nameTracks);
-  $("jobs-name").textContent = naming.length
-    ? "Name tracks · " + naming.length
+  const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines));
+  $("jobs-name").textContent = reviews.length
+    ? (reviews.every(j => j.nameTracks) ? "Name tracks · " : "Review · ") + reviews.length
     : live.length
     ? "Working · " + live.length
     : "Activity";
@@ -1406,10 +1427,11 @@ async function poll() {
         next?.focus({ preventScroll: true });
       }
     }
-    if (followNameJob && ready.some((j) => j.id === followNameJob)) {
-      const review = naming.find((j) => j.id === followNameJob);
-      followNameJob = null;
-      if (review) await reviewTrackNames(review.id);
+    if (followReviewJob && ready.some(j => j.id === followReviewJob)) {
+      const review = reviews.find(j => j.id === followReviewJob);
+      followReviewJob = null;
+      if (review?.nameTracks) await reviewTrackNames(review.id);
+      else if (review?.reviewLines) await reviewUncertainLines(review.id);
     }
   }
   return library;
@@ -1591,11 +1613,14 @@ async function reviewTrackNames(job, fromEditor = false) {
     stopTrackPreview();
     form.inert = true;
     try {
-      await api("confirm-track-names", { ...(review.pendingReview ? {job} : {project: job}), revision: review.revision, assignments });
+      const result = await api("confirm-track-names", { ...(review.pendingReview ? {job} : {project: job}), revision: review.revision, assignments });
       if (p?.id === review.project) await openProject(review.project);
       await poll();
       if (dialogType === "track-names" || !dialog.open) {
-        if (review.pendingReview) jobsDialog();
+        if (review.pendingReview) {
+          jobsDialog();
+          if (result.reviewLines) await reviewUncertainLines(job);
+        }
         else closeModal();
       }
     } finally {
@@ -1618,6 +1643,45 @@ async function reviewTrackNames(job, fromEditor = false) {
     }
   });
   selects[0]?.focus();
+}
+async function reviewUncertainLines(job, fromEditor = false) {
+  if (recordingBusy || importRequests.has(job)) return;
+  await flush();
+  const target = fromEditor ? {project: job} : {job};
+  const review = await api("uncertain-lines", target);
+  if (importRequests.has(job)) return;
+  if (fromEditor ? p?.id !== job || dialog.open : !dialog.open || dialogType !== "jobs") return;
+
+  showLineReview(review, {
+    modal, handle, play: playTrackPreview, stop: stopTrackPreview,
+    submit: async edits => {
+      if (review.pendingReview || Object.keys(edits).length) {
+        await api("confirm-uncertain-lines", { ...target, revision: review.revision, edits });
+      }
+      if (p?.id === review.project && Object.keys(edits).length) {
+        const current = p;
+        const latest = await api("project?id=" + encodeURIComponent(current.id));
+        if (p === current && pending === persisted) {
+          const before = snapshot();
+          const sameVersion = current.revision === review.revision;
+          Object.assign(current, latest);
+          if (sameVersion && snapshot() !== before) rememberUndo(before);
+          else if (!sameVersion) { undo = []; redo = []; }
+          setSelection(current.cues.filter(c => selectedIds.has(c.id)).map(c => c.id), selected, selectionAnchor);
+          render();
+          if (audio.playing) audio.schedule();
+        }
+      }
+      if (dialogType === "line-review" && dialog.open) {
+        if (review.pendingReview) jobsDialog();
+        else {
+          closeModal();
+          ($("mix-review-lines") || $("mix-tab")).focus();
+        }
+      }
+      await poll();
+    },
+  });
 }
 function libraryDialog() {
   modal(

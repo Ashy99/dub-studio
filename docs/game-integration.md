@@ -6,7 +6,7 @@
 
 Paste the YouTube URL, choose the start and length if needed, and create the map. Studio prepares audio, timed lines and character tracks in the background. A matching local download can supply the media. Play from **Clips → My Library** by searching for **Dub Studio**. If the library was open during installation, switch to another tab and back. The game picks up the clip without a restart. Select **MAKE → Your Projects** for the editable version.
 
-Select **Name unidentified tracks** during import to review voices with missing names. Play an excerpt, then choose an existing cast member or add a new one. Several detected fragments can share a character, including someone already named by the captions. Saved drafts offer the same repair in the Mixer. The optional Codex naming step is under **Advanced tools** in Add clip. Players choose or receive their parts in the game.
+Select **Name unidentified tracks** during import to review voices with missing names. Play an excerpt, then choose an existing cast member or add a new one. Several detected fragments can share a character, including someone named in a local subtitle file. Saved drafts offer the same repair in the Mixer. The optional Codex naming step is under **Advanced tools** in Add clip. Players choose or receive their parts in the game.
 
 ## Character assignments and overlaps
 

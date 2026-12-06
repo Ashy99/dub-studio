@@ -174,7 +174,7 @@ def worker_main(stage):
 
     from .prepare import prepare, prepare_clip
     from .project import project_dir
-    from .server import name_draft_voices, stage_game_import, wants_track_review
+    from .server import first_review, name_draft_voices, stage_game_import
     from .tooling import ensure
 
     def report(message):
@@ -208,7 +208,7 @@ def worker_main(stage):
                 except Exception as exc:
                     warnings.append(f"Codex naming skipped. {exc}")
             project = load(key)
-            install = install and not wants_track_review(project, options)
+            install = install and not first_review(project, options)
         game = None
         if install:
             game = stage_game_import(

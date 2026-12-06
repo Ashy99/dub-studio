@@ -243,15 +243,23 @@ def speaker_turns(audio, segment, embedding, *, speaker_count=None):
     ]
 
 
-def transcribe(audio, language, report, *, return_language=False):
+def transcription_mode(options):
+    mode = options.get("transcriptionMode", "fast")
+    if mode not in ("fast", "accurate"):
+        raise ValueError("Choose Fast or More accurate transcription.")
+    return mode
+
+
+def transcribe(audio, language, report, *, mode="fast", return_language=False, word_times=None, windows=None):
     import soundfile as sf
     from faster_whisper import WhisperModel
     from huggingface_hub import snapshot_download
 
-    names = ["small.en"] if language == "en" else ["small", "medium"]
-    # Reuse an installed multilingual English-capable model while offline.
-    if language == "en":
-        names += ["small", "medium"]
+    if mode == "accurate":
+        names = ["medium"]
+    else:
+        # Preserve the fast import's existing cache preference for English.
+        names = ["small.en", "small", "medium"] if language == "en" else ["small", "medium"]
     chosen = None
     for name in names:
         try:
@@ -273,11 +281,8 @@ def transcribe(audio, language, report, *, return_language=False):
                 break
         except (OSError, ValueError):
             pass
-    report(
-        "Loading local transcription model…"
-        if chosen
-        else "Downloading the local Whisper transcription model…"
-    )
+    action = "Loading" if chosen else "Downloading"
+    report(f"{action} local Whisper {name if chosen else names[0]} model…")
     decoder = WhisperModel(
         chosen or names[0], device="cpu", compute_type="int8", cpu_threads=CPU
     )
@@ -287,10 +292,11 @@ def transcribe(audio, language, report, *, return_language=False):
     segments, info = decoder.transcribe(
         samples,
         language=None if language == "auto" else language,
-        beam_size=2,
+        beam_size=5 if mode == "accurate" else 2,
         condition_on_previous_text=False,
         word_timestamps=True,
         vad_filter=False,
+        clip_timestamps=[t for window in windows for t in window] if windows else "0",
     )
     lines = []
     for segment in segments:
@@ -300,6 +306,8 @@ def transcribe(audio, language, report, *, return_language=False):
         if segment.no_speech_prob > 0.80 and segment.avg_logprob < -1:
             continue
         words = list(segment.words or [])
+        if word_times is not None:
+            word_times.extend((w.start, w.end, w.word) for w in words if w.end > w.start)
         if not words:
             if segment.text.strip():
                 lines.append((segment.start, segment.end, segment.text.strip()))

@@ -92,6 +92,42 @@ def unnamed_tracks(project):
     return tracks
 
 
+def uncertain_lines(project):
+    lines = [
+        {**{key: c[key] for key in ("id", "start", "end", "role", "text")},
+         "reviewReason": c.get("reviewReason") or "Marked for review."}
+        for c in project["cues"] if c.get("review")
+    ]
+    return sorted(lines, key=lambda c: (c["start"], c["end"]))
+
+
+def apply_line_edits(project, edits):
+    lines = {c["id"]: c for c in project["cues"] if c.get("review")}
+    roles = {r["id"] for r in project["roles"]}
+    if not isinstance(edits, dict) or not edits.keys() <= lines.keys():
+        raise ValueError("Only lines currently marked for review can be edited here.")
+    for fields in edits.values():
+        if not isinstance(fields, dict) or not fields.keys() <= {"text", "role", "review"}:
+            raise ValueError("Choose a character, enter line text or mark the line reviewed.")
+        if "text" in fields and (not isinstance(fields["text"], str) or len(fields["text"]) > 4000):
+            raise ValueError("Line text must be at most 4000 characters.")
+        if "role" in fields and (not isinstance(fields["role"], str) or fields["role"] not in roles):
+            raise ValueError("Choose a voice track from the current project.")
+        if "review" in fields and type(fields["review"]) is not bool:
+            raise ValueError("The line review flag must be true or false.")
+    changed = False
+    for key, fields in edits.items():
+        line = lines[key]
+        if any(line.get(field) != value for field, value in fields.items()):
+            if "role" in fields and fields["role"] != line["role"]:
+                line.pop("timelineSlot", None)
+            line.update(fields)
+            if not line.get("review"):
+                line.pop("reviewReason", None)
+            changed = True
+    return changed
+
+
 def apply_track_names(project, names):
     eligible = {item["id"] for item in unnamed_tracks(project)}
     if not isinstance(names, dict) or not names.keys() <= eligible:
