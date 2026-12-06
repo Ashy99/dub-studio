@@ -2,7 +2,7 @@
 
 Turn a YouTube clip into a playable Dub Night Live map on Windows.
 
-[Browse playable maps made with Dub Studio on the Steam Workshop](https://steamcommunity.com/id/MankDeems/myworkshopfiles/?appid=5099290).
+[Browse playable maps made with Dub Studio on the Steam Workshop](https://steamcommunity.com/workshop/browse/?appid=5099290&browsesort=textsearch&section=readytouseitems&p=1&num_per_page=30&days=7&searchtext=%22dub+studio%22).
 
 For a 2-minute video, it takes about 15 minutes on average to go from a YouTube link to a playable map, including time to review the subtitles and make minor corrections.
 
