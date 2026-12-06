@@ -5,6 +5,7 @@ import { cropStep, cropTime, timeInput } from "./crop.js";
 import { speakerMarkerStep } from "./speaker-markers.js";
 import { bindTimelineMenu } from "./timeline-menu.js";
 import { showLineReview } from "./line-review.js";
+import { bindPlaybackShortcut } from "./playback-shortcut.js";
 mountIcons();
 const $ = (id) => document.getElementById(id),
   uid = () => crypto.randomUUID().replaceAll("-", "");
@@ -17,6 +18,7 @@ let dialogType = "",
   library = { projects: [], jobs: [] },
   selected = null,
   selectedIds = new Set(),
+  selectedTrackIds = new Set(),
   selectionAnchor = null,
   p = null,
   loop = false,
@@ -181,6 +183,7 @@ function snapshot() {
     guide: p.guide,
     selected,
     selectedIds: [...selectedIds],
+    selectedTracks: [...selectedTrackIds],
     selectionAnchor,
   });
 }
@@ -203,13 +206,15 @@ function change(fn) {
 }
 function restore(from, to) {
   if (!p || recordingBusy || !from.length) return;
+  const timelineFocused = $("timeline-scroll").contains(document.activeElement);
   to.push(snapshot());
   const state = JSON.parse(from.pop());
-  const { selected: primary, selectedIds: ids, selectionAnchor: anchor, ...project } = state;
+  const { selected: primary, selectedIds: ids, selectionAnchor: anchor, selectedTracks, ...project } = state;
   Object.assign(p, project);
-  setSelection(ids, primary, anchor);
+  setSelection(ids, primary, anchor, selectedTracks);
   markChanged();
   render();
+  if (timelineFocused) focusSelection();
   if (audio.playing) audio.schedule();
 }
 function pause() {
@@ -221,13 +226,45 @@ function seek(t) {
   audio.seek(t);
   position();
 }
-function setSelection(ids, primary, anchor = primary) {
+function setSelection(ids, primary, anchor = primary, tracks = []) {
   selectedIds = new Set(ids);
+  selectedTrackIds = new Set(tracks);
   selected = selectedIds.has(primary) ? primary : selectedIds.values().next().value ?? null;
   selectionAnchor = selectedIds.has(anchor) ? anchor : selected;
+  if (!selected && loop) {
+    loop = false;
+    audio.limit = null;
+  }
 }
 function selectOnly(id) {
   setSelection(id ? [id] : [], id);
+}
+function pruneSelection() {
+  setSelection(p.cues.filter(c => selectedIds.has(c.id)).map(c => c.id), selected, selectionAnchor,
+    p.roles.filter(r => selectedTrackIds.has(r.id)).map(r => r.id));
+}
+function focusSelection() {
+  if (selected) return focusCue(selected);
+  const track = selectedTrackIds.values().next().value;
+  const head = track && $("sequence").querySelector('[data-track-select="' + CSS.escape(track) + '"]');
+  (head || $("timeline-scroll")).focus({preventScroll: true});
+}
+function selectTrack(id, event) {
+  const ids = event.ctrlKey || event.metaKey ? new Set(selectedTrackIds) : new Set();
+  if (ids.has(id)) ids.delete(id);
+  else ids.add(id);
+  setSelection([], null, null, ids);
+  view = "line";
+  render();
+  $("sequence").querySelector('[data-track-select="' + CSS.escape(id) + '"]')?.focus({preventScroll: true});
+}
+function boxSelect(ids, event = {}) {
+  const additive = event.ctrlKey || event.metaKey;
+  if (additive && !ids.length) return;
+  setSelection(additive ? [...selectedIds, ...ids] : ids, additive ? selected : ids[0]);
+  view = "line";
+  render();
+  $("timeline-scroll").focus({preventScroll: true});
 }
 function gestureSelection(id, modifiers = {}) {
   const toggle = modifiers.ctrlKey || modifiers.metaKey;
@@ -316,31 +353,39 @@ function newRole(assignIds = []) {
   };
   $("role-name").focus();
 }
-function deleteVoiceTrack(id) {
-  const role = p?.roles.find(r => r.id === id);
-  if (!role || recordingBusy) return;
-  const lines = p.cues.filter(c => c.role === id);
+function deleteSelectedClips() {
+  if (!p || recordingBusy || !selectedIds.size) return;
+  const count = selectedIds.size;
+  change(() => {
+    p.cues = p.cues.filter(c => !selectedIds.has(c.id));
+    selectOnly(null);
+  });
+  status(count === 1 ? "Deleted 1 voice clip. Undo to restore it." : "Deleted " + count + " voice clips. Undo to restore them.");
+  $("timeline-scroll").focus({preventScroll: true});
+}
+function deleteVoiceTracks(ids) {
+  const tracks = p?.roles.filter(r => ids.has(r.id));
+  if (!tracks?.length || recordingBusy) return;
+  const lines = p.cues.filter(c => ids.has(c.role));
+  const single = tracks.length === 1;
+  const label = single ? tracks[0].name : tracks.length + " voice tracks";
   const inMixer = view === "mix";
   function remove() {
     change(() => {
-      if (active()?.role === id && loop) {
-        loop = false;
-        audio.limit = null;
-      }
-      p.roles = p.roles.filter(r => r.id !== id);
-      p.cues = p.cues.filter(c => c.role !== id);
-      setSelection(p.cues.filter(c => selectedIds.has(c.id)).map(c => c.id), selected, selectionAnchor);
+      p.roles = p.roles.filter(r => !ids.has(r.id));
+      p.cues = p.cues.filter(c => !ids.has(c.role));
+      pruneSelection();
     });
-    status("Deleted " + role.name + " voice track. Undo to restore it.");
+    status(single ? "Deleted " + label + " voice track. Undo to restore it." : "Deleted " + label + ". Undo to restore them.");
     (inMixer ? $("mix-add") : $("timeline-scroll")).focus({preventScroll: true});
   }
   if (!lines.length) return remove();
-  modal("delete-track", "Delete " + role.name + "?",
-    '<p class="hint">Remove this voice track and its ' +
+  modal("delete-track", "Delete " + label + "?",
+    '<p class="hint">Remove ' + (single ? 'this voice track and its ' : 'these voice tracks and their ') +
     (lines.length === 1 ? "1 line" : lines.length + " lines") +
-    ' from the timeline? Undo restores the track, lines and takes.</p>' +
+    ' from the timeline? Undo restores the ' + (single ? 'track' : 'tracks') + ', lines and takes.</p>' +
     '<div class="dialog-actions"><button id="cancel-delete-track" class="subtle">Cancel</button>' +
-    '<button id="confirm-delete-track" class="primary">Delete voice track</button></div>');
+    '<button id="confirm-delete-track" class="primary">Delete voice ' + (single ? 'track' : 'tracks') + '</button></div>');
   $("cancel-delete-track").onclick = closeModal;
   $("confirm-delete-track").onclick = () => { closeModal(); remove(); };
   $("cancel-delete-track").focus();
@@ -352,7 +397,7 @@ function addLine() {
     end = round(Math.min(p.duration, start + 2));
   const c = {
     id: uid(),
-    role: old?.role || p.roles[0]?.id,
+    role: old?.role || selectedTrackIds.values().next().value || p.roles[0]?.id,
     text: "",
     start,
     end,
@@ -412,6 +457,9 @@ const timeline = new Timeline($("sequence"), {
   get selectedIds() {
     return selectedIds;
   },
+  get selectedTrackIds() {
+    return selectedTrackIds;
+  },
   get recording() {
     return recordingBusy;
   },
@@ -420,6 +468,8 @@ const timeline = new Timeline($("sequence"), {
   pause,
   select: gestureSelection,
   gestureSelection,
+  boxSelect,
+  selectTrack,
   commitMove,
   seek,
   newRole,
@@ -439,7 +489,7 @@ bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
     common: roles.size === 1 ? roles.values().next().value : null,
     assign: role => commitMove(ids, {role}),
     add: () => newRole(ids),
-    deleteTrack: laneId && !cueId ? () => deleteVoiceTrack(laneId) : null,
+    deleteTrack: laneId && !cueId ? () => deleteVoiceTracks(new Set([laneId])) : null,
     focus: () => cueId ? focusCue(cueId) : $("timeline-scroll").focus({preventScroll:true}),
   };
 });
@@ -489,6 +539,7 @@ function render() {
   position();
 }
 function inspector() {
+  $("line-tab").textContent = selectedTrackIds.size ? "Track inspector" : "Line inspector";
   $("line-tab").setAttribute("aria-pressed", view === "line");
   $("mix-tab").setAttribute("aria-pressed", view === "mix");
   const body = $("inspect-body"),
@@ -502,11 +553,30 @@ function inspector() {
     renderMixer(body);
     return;
   }
+  if (selectedTrackIds.size) {
+    const tracks = p.roles.filter(r => selectedTrackIds.has(r.id));
+    const heading = tracks.length === 1 ? tracks[0].name : tracks.length + " voice tracks selected";
+    const clips = p.cues.filter(cue => selectedTrackIds.has(cue.role)).length;
+    const mixButton = (key, label) => {
+      const state = tracks.every(r => r[key]) ? "true" : tracks.some(r => r[key]) ? "mixed" : "false";
+      return '<button id="track-' + key + '" aria-pressed="' + state + '">' + label + '</button>';
+    };
+    body.innerHTML = '<div class="group-head"><h3>' + esc(heading) + '</h3>' +
+      '<button class="icon" id="delete-selected-tracks" title="Delete selected tracks (Delete)" aria-label="Delete selected voice tracks">' + icon("trash") + '</button></div>' +
+      '<p class="hint">' + clips + (clips === 1 ? ' voice clip' : ' voice clips') + '</p>' +
+      '<div class="buttons track-mix-actions">' + mixButton("mute", "Mute (M)") + mixButton("solo", "Solo (S)") + '</div>';
+    $("delete-selected-tracks").onclick = () => deleteVoiceTracks(selectedTrackIds);
+    $("track-mute").onclick = () => toggleTrackMix("mute");
+    $("track-solo").onclick = () => toggleTrackMix("solo");
+    return;
+  }
   if (selectedIds.size > 1) {
     const roles = new Set(p.cues.filter(c => selectedIds.has(c.id)).map(c => c.role));
     const common = roles.size === 1 ? roles.values().next().value : null;
-    body.innerHTML = '<h3>' + selectedIds.size + ' clips selected</h3><label class="field">Voice track<select id="selection-role">' +
+    body.innerHTML = '<div class="group-head"><h3>' + selectedIds.size + ' clips selected</h3>' +
+      '<button id="delete-clips" class="icon" title="Delete selected clips (Delete)" aria-label="Delete selected clips">' + icon("trash") + '</button></div><label class="field">Voice track<select id="selection-role">' +
       (common ? '' : '<option value="" disabled selected>Multiple voices</option>') + roleOptions(common) + '</select></label>';
+    $("delete-clips").onclick = deleteSelectedClips;
     $("selection-role").onchange = e => commitMove(selectedIds, {role: e.target.value});
     return;
   }
@@ -623,12 +693,7 @@ function inspector() {
         change(() => (c.end = round(clamp(n, c.start + 0.015, p.duration))));
     };
   $("review").onclick = () => change(() => (c.review = !c.review));
-  $("delete-line").onclick = () => {
-    change((p) => {
-      p.cues = p.cues.filter((x) => x.id !== c.id);
-      selectOnly(p.cues[0]?.id);
-    });
-  };
+  $("delete-line").onclick = deleteSelectedClips;
   $("take-select").onchange = (e) => {
     const v = e.target.value;
     change(() => (c.active = v || null));
@@ -713,7 +778,7 @@ function renderMixer(body) {
       }),
   );
   body.querySelectorAll("[data-delete-role]").forEach(el => {
-    el.onclick = () => deleteVoiceTrack(el.dataset.deleteRole);
+    el.onclick = () => deleteVoiceTracks(new Set([el.dataset.deleteRole]));
   });
   $("mix-add").onclick = () => newRole();
   if ($("assign-voices")) $("assign-voices").onclick = handle(() => reviewTrackNames(p.id, true));
@@ -797,7 +862,43 @@ $("video").addEventListener(
   () => ($("play").innerHTML = icon("play")),
 );
 $("video").addEventListener("loadedmetadata", position);
-$("play").onclick = handle(play);
+let pendingPlay = null;
+async function toggleMainPlayback() {
+  if (pendingPlay) {
+    pendingPlay = null;
+    pause();
+    return;
+  }
+  if (!p || recordingBusy || audio.playing) return play();
+  const request = play();
+  pendingPlay = request;
+  try { await request; }
+  catch (err) { if (pendingPlay === request || err.name !== "AbortError") throw err; }
+  finally { if (pendingPlay === request) pendingPlay = null; }
+}
+$("play").onclick = handle(toggleMainPlayback);
+bindPlaybackShortcut(handle((target) => {
+  if (recordingBusy) return finishRecording();
+  if (dialog.open) {
+    const marker = $("speaker-marker-review");
+    if (marker) {
+      if (!marker.inert && !$("marker-editor").hidden) $("marker-play").click();
+      return;
+    }
+    if (dialogType === "line-review" || dialogType === "track-names") {
+      let button = $("review-preview");
+      if (dialogType === "track-names") {
+        const row = target.closest?.(".track-name-row");
+        button = trackPreview && !trackPreview.sample.paused ? trackPreview.button :
+          row?.querySelector("[data-track-preview]") ?? trackPreview?.button ?? content.querySelector("[data-track-preview]");
+      }
+      if (button && !button.closest("[inert]")) button.click();
+      return;
+    }
+  }
+  return toggleMainPlayback();
+}), () => Boolean(p || recordingBusy || (dialog.open &&
+  ($("speaker-marker-review") || dialogType === "line-review" || dialogType === "track-names"))));
 $("rewind").onclick = () => seek(0);
 $("new-line").onclick = addLine;
 $("split").onclick = splitLine;
@@ -830,24 +931,50 @@ $("mix-tab").onclick = () => {
 };
 timeline.bindZoom($("zoom"), $("fit"));
 new ResizeObserver(() => timeline.render()).observe($("timeline-scroll"));
+function toggleTrackMix(key) {
+  const tracks = p.roles.filter(r => selectedTrackIds.has(r.id));
+  if (!tracks.length) return;
+  const focusId = document.activeElement.id;
+  const enabled = !tracks.every(r => r[key]);
+  change(() => { for (const r of tracks) r[key] = enabled; });
+  if (focusId === "track-" + key) $(focusId)?.focus({preventScroll:true});
+  else focusSelection();
+}
 document.addEventListener("keydown", (e) => {
   if (
+    e.defaultPrevented || e.isComposing || e.altKey || timeline.cancelGesture ||
     e.target.closest("input,textarea,select,[contenteditable]") ||
     dialog.open ||
     recordingBusy ||
     !p
   )
     return;
-  const k = e.key.toLowerCase();
-  if (e.ctrlKey && k === "z") {
+  const k = e.key.toLowerCase(), command = e.ctrlKey || e.metaKey;
+  const onTimeline = $("timeline-scroll").contains(e.target);
+  if (command && (k === "z" || k === "y")) {
     e.preventDefault();
-    if (e.shiftKey) restore(redo, undo);
+    if (e.shiftKey || k === "y") restore(redo, undo);
     else restore(undo, redo);
-  } else if (k === " " && !e.target.closest("button")) {
+  } else if (command && k === "a" && onTimeline) {
     e.preventDefault();
-    handle(play)();
-  } else if (k === "s" && !e.ctrlKey) splitLine();
-  else if (k === "l") $("loop").click();
+    if (selectedTrackIds.size) {
+      setSelection([], null, null, p.roles.map(r => r.id));
+      render();
+      focusSelection();
+    } else boxSelect(p.cues.map(c => c.id));
+  } else if (command) return;
+  else if (onTimeline && (k === "delete" || k === "backspace")) {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (selectedTrackIds.size) deleteVoiceTracks(selectedTrackIds);
+    else deleteSelectedClips();
+  } else if (onTimeline && k === "escape") {
+    boxSelect([]);
+  } else if (onTimeline && selectedTrackIds.size && (k === "m" || k === "s")) {
+    e.preventDefault();
+    if (!e.repeat) toggleTrackMix(k === "m" ? "mute" : "solo");
+  } else if (k === "s" && !selectedTrackIds.size && !e.repeat) splitLine();
+  else if (k === "l" && !e.repeat) $("loop").click();
   else if (k === "home") {
     e.preventDefault();
     seek(0);
@@ -1436,44 +1563,61 @@ async function poll() {
   }
   return library;
 }
+function previewPlaying(button, playing) {
+  button.innerHTML = icon(playing ? "pause" : "play");
+  button.setAttribute("aria-pressed", String(playing));
+}
 function stopTrackPreview() {
   if (!trackPreview) return;
   const { sample, button, timer } = trackPreview;
   trackPreview = null;
   clearTimeout(timer);
   sample.pause();
-  button.innerHTML = icon("play");
-  button.setAttribute("aria-pressed", "false");
+  previewPlaying(button, false);
 }
 async function playTrackPreview(project, track, button) {
-  const same = trackPreview?.button === button;
-  stopTrackPreview();
-  if (same) return;
   if (recordingBusy) throw Error("Finish recording before previewing a voice.");
-  if (audio.playing) pause();
-  const sample = new Audio(media(project, "guide.wav") + "#t=" + track.start + "," + track.end);
-  const preview = { sample, button, timer: 0 };
-  trackPreview = preview;
-  button.innerHTML = icon("stop");
-  button.setAttribute("aria-pressed", "true");
-  sample.onloadedmetadata = () => { sample.currentTime = track.start; };
-  const finish = () => { if (trackPreview?.sample === sample) stopTrackPreview(); };
-  // Media timeupdate events can be over 200 ms apart. Schedule the cue end
-  // against the playback clock so an adjacent line stays outside the sample.
-  function limitPlayback() {
-    clearTimeout(preview.timer);
-    if (trackPreview !== preview || sample.paused) return;
-    const remaining = track.end - sample.currentTime;
-    if (remaining <= 0.002) finish();
-    else preview.timer = setTimeout(limitPlayback, remaining * 1000);
+  if (audio.playing || pendingPlay) {
+    pendingPlay = null;
+    pause();
   }
-  sample.onplaying = sample.onseeked = limitPlayback;
-  sample.onended = sample.onpause = finish;
-  sample.ontimeupdate = () => { if (sample.currentTime >= track.end) finish(); };
-  try { await sample.play(); }
+  if (trackPreview?.button !== button) {
+    stopTrackPreview();
+    const sample = new Audio(media(project, "guide.wav") + "#t=" + track.start + "," + track.end);
+    const preview = { sample, button, timer: 0 };
+    trackPreview = preview;
+    sample.onloadedmetadata = () => { sample.currentTime = track.start; };
+    const finish = () => { if (trackPreview === preview) stopTrackPreview(); };
+    // Media timeupdate events can be over 200 ms apart. Stop at the cue boundary.
+    function limitPlayback() {
+      clearTimeout(preview.timer);
+      if (trackPreview !== preview || sample.paused) return;
+      const remaining = track.end - sample.currentTime;
+      if (remaining <= 0.002) finish();
+      else preview.timer = setTimeout(limitPlayback, remaining * 1000);
+    }
+    sample.onplaying = sample.onseeked = limitPlayback;
+    sample.onended = finish;
+    sample.ontimeupdate = () => { if (sample.currentTime >= track.end) finish(); };
+    sample.onpause = () => {
+      if (trackPreview !== preview || !sample.paused) return;
+      clearTimeout(preview.timer);
+      if (sample.ended || sample.currentTime >= track.end - 0.002) finish();
+      else previewPlaying(button, false);
+    };
+  }
+  const preview = trackPreview;
+  if (!preview.sample.paused) {
+    preview.sample.pause();
+    clearTimeout(preview.timer);
+    previewPlaying(button, false);
+    return;
+  }
+  previewPlaying(button, true);
+  try { await preview.sample.play(); }
   catch (err) {
-    if (trackPreview?.sample !== sample) return;
-    finish();
+    if (trackPreview !== preview || err.name === "AbortError") return;
+    stopTrackPreview();
     throw err;
   }
 }
@@ -1668,7 +1812,7 @@ async function reviewUncertainLines(job, fromEditor = false) {
           Object.assign(current, latest);
           if (sameVersion && snapshot() !== before) rememberUndo(before);
           else if (!sameVersion) { undo = []; redo = []; }
-          setSelection(current.cues.filter(c => selectedIds.has(c.id)).map(c => c.id), selected, selectionAnchor);
+          pruneSelection();
           render();
           if (audio.playing) audio.schedule();
         }

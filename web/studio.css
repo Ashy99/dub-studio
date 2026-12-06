@@ -565,6 +565,30 @@ textarea {
   flex-shrink: 0;
   margin: 0 2px 0 1px;
 }
+.track-select {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 5px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+.track-select:hover:enabled { background: var(--surface2); }
+.track-selected .track-head {
+  background: #302c43;
+  box-shadow: inset 3px 0 var(--lav);
+}
+.track-selected .rail { background: #1c1b2c; }
+.track-mix-actions button[aria-pressed="true"] {
+  border-color: var(--lav);
+  color: var(--lav);
+}
+.track-mix-actions button[aria-pressed="mixed"] { border-style: dashed; }
 .mini {
   min-height: 0;
   height: 19px;
@@ -615,12 +639,13 @@ textarea {
 }
 .track-head:has(.slot-nav) {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-content: center;
   gap: 2px 4px;
 }
 .slot-nav {
-  grid-column: 2 / -1;
+  grid-column: 1 / -1;
+  margin-left: 16px;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -699,11 +724,23 @@ textarea {
   background: color-mix(in srgb, var(--role) 30%, #111925);
   border-color: var(--role);
 }
-.cue.selected {
+.cue.selected, .cue.marquee-hit {
   border: 2px solid var(--role);
   box-shadow: 0 0 0 1px #111525;
 }
-.timeline-scroll .track-head, .timeline-scroll .rail { user-select: none; cursor: grab; }
+.timeline-scroll .track-head, .timeline-scroll .rail { user-select: none; }
+.timeline-scroll .rail, .timeline-scroll.selecting-cues { cursor: crosshair; }
+.selecting-cues:not(.marquee-additive) .cue.selected:not(.marquee-hit) {
+  border: 1px solid color-mix(in srgb, var(--role) 66%, var(--bg));
+  box-shadow: none;
+}
+.cue-marquee {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  border: 1px solid var(--lav);
+  background: color-mix(in srgb, var(--lav) 13%, transparent);
+}
 .timeline-scroll.panning, .timeline-scroll.panning *,
 .moving-cue, .moving-cue * { cursor: grabbing !important; }
 .trimming-cue, .trimming-cue * { cursor: ew-resize !important; }
