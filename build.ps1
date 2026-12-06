@@ -9,7 +9,7 @@ try {
     }
     & $python -m pip install -r requirements.txt pyinstaller==6.22.3
     if ($LASTEXITCODE) { throw 'Could not install the build environment.' }
-    & $python -m PyInstaller --noconfirm DubStudio.spec
+    & $python -m PyInstaller --clean --noconfirm DubStudio.spec
     if ($LASTEXITCODE) { throw 'Packaging failed.' }
     Copy-Item -LiteralPath README.md,THIRD-PARTY.md -Destination dist\DubStudio -Force
     Copy-Item -LiteralPath docs -Destination dist\DubStudio -Recurse -Force
