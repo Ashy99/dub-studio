@@ -135,6 +135,22 @@ def spoken_windows(rows):
     return result
 
 
+def bracketed_samples(hints, turns):
+    """Find gaps between same-name marks inside one uninterrupted, uncontested turn."""
+    ordered = sorted(hints, key=lambda hint: hint["start"])
+    result = []
+    for left, right in zip(ordered, ordered[1:]):
+        if left["name"] != right["name"] or left["end"] >= right["start"]:
+            continue
+        start, end = left["start"], right["end"]
+        if any(h is not left and h is not right and h["start"] < end and h["end"] > start for h in ordered):
+            continue
+        active = [(a, b, who) for a, b, who in turns if a < end and b > start]
+        if len(active) == 1 and active[0][0] <= start and active[0][1] >= end:
+            result.append((left["end"], right["start"], active[0][2], left["name"]))
+    return result
+
+
 def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo, voice_marks=None):
     """Return trusted cluster names, line names and indices needing review.
 

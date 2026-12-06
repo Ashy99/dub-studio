@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from itertools import permutations
 
-from . import speaker_hints
+from . import speaker_hints, voice_references
 from .project import cast_name_key, cue, role
 
 
@@ -204,6 +204,8 @@ def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, v
 
     assigned = {}
     reasons = dict(review_reasons)
+    brackets = speaker_hints.bracketed_samples(hints, turns) if draft and not stereo and count > 1 else []
+    uncertain_match = {voice_references.WEAK, voice_references.TIED, voice_references.NO_PROFILE}
     # Place authored, explicitly marked and independently decoded parts before
     # ambiguous captions, so a guess cannot take an identified person's lane.
     ordered = sorted(
@@ -229,6 +231,15 @@ def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, v
             )
 
         slot = direct.get(i)
+        if brackets and reasons.get(i) in uncertain_match and i not in (voice_matches or {}):
+            # A cluster can represent different characters in different passages.
+            # Keep the review flag and use the two local marks for this passage only.
+            for begin, end, speaker, name in brackets:
+                if begin <= a and b <= end and who == speaker and not any(
+                    j != i and _shared(a, b, s, e) > 0.12 for j, (s, e, _, _) in enumerate(windows)
+                ):
+                    slot = slots[cast_name_key(name)]
+                    break
         if slot is None:
             if who in cluster_slot and who not in conflicted:
                 slot = cluster_slot[who]

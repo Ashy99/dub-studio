@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from studio import prepare, voice_references as vr
+from studio import counted_cast, prepare, speaker_hints, voice_references as vr
 from studio.project import ROOT, load
 
 
@@ -115,6 +115,31 @@ class VoiceReferenceTests(unittest.TestCase):
         self.assertEqual(matches, {2: "Kit"})
         self.assertEqual(reasons, {})
         self.assertEqual(trusted, {("Kit", 0, 1)})
+
+    def test_provisional_lane_uses_two_local_marks_and_keeps_its_review_flag(self):
+        turns = [(0, 9, 0)]
+        hints = [mark("Kit", 0, 1), mark("Mara", 2, 3), mark("Mara", 5, 6), mark("Kit", 7, 8)]
+        rows = [(0, 1, "A", None), (2, 3, "B", None), (3.4, 4.4, "Between", None),
+                (5, 6, "C", None), (7, 8, "D", None), (8.2, 9, "Outside", None)]
+        trusted = {("Kit", 0, 1), ("Kit", 7, 8)}
+        def assign(rows=rows, hints=hints, turns=turns, draft=True, matches=None):
+            roles, cues, *_ = counted_cast.assign(rows, turns, 2, draft, hints, {},
+                {2: vr.WEAK, 5: vr.WEAK}, voice_matches=matches, voice_marks=trusted)
+            cast = {r["id"]:r["name"] for r in roles}
+            return [(cast[c["role"]], c["review"]) for c in cues]
+        result = assign()
+        self.assertEqual(result[2], ("Mara", True))
+        self.assertEqual(result[5], ("Kit", True))
+        self.assertEqual(result[1], ("Mara", False))
+        self.assertEqual(assign(matches={2:"Kit"})[2][0], "Kit")
+        self.assertEqual(assign(hints=hints+[mark("Kit", 4.6, 4.9)])[2][0], "Kit")
+        self.assertEqual(assign(turns=turns+[(4.6, 4.8, 1)])[2][0], "Kit")
+        self.assertEqual(assign(rows=rows+[(3.5,4.1,"Other",None)])[2][0], "Kit")
+        authored = list(rows)
+        authored[2] = (3.4, 4.4, "Between", "Kit")
+        self.assertEqual(assign(rows=authored, draft=False)[2][0], "Kit")
+        self.assertFalse(speaker_hints.bracketed_samples(hints[1:3], [(2, 3, 0), (3, 5, 1), (5, 6, 0)]))
+        self.assertFalse(speaker_hints.bracketed_samples(hints[1:3], [(2, 3, 0), (5, 6, 0)]))
 
     def test_missing_model_preserves_direct_marks_and_flags_comparison(self):
         notes = []
