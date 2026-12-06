@@ -1106,10 +1106,7 @@ $("mix-tab").onclick = () => {
   inspector();
 };
 timeline.bindZoom($("zoom"), $("fit"));
-new ResizeObserver(() => {
-  if ($("timeline-track-name")) timeline.sizeRails();
-  else timeline.render();
-}).observe($("timeline-scroll"));
+new ResizeObserver(() => timeline.resize()).observe($("timeline-scroll"));
 function toggleTrackMix(key) {
   const tracks = p.roles.filter(r => selectedTrackIds.has(r.id));
   if (!tracks.length) return;

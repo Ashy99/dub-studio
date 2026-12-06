@@ -124,3 +124,25 @@ class CancelImportTests(unittest.TestCase):
         self.assertEqual(server.pending[key]["status"], "cancelled")
         self.assertEqual(load(project["id"]), project)
         self.assertEqual(published.read_text(), "Previously installed")
+
+    def test_successful_cast_install_consumes_same_job_and_rejects_late_cancellation(self):
+        project = self.saved_project()
+        key = uid()
+        actor = project["roles"][0]["id"]
+        mapping = {actor: [actor]}
+        server.pending[key] = dict(id=key, status="attention", mapCast=True,
+                                   canCancel=True, project=project["id"])
+        @contextmanager
+        def encoded(options, project_id, report, stop, *, saved_project):
+            self.assertEqual(options["castMapping"], mapping)
+            yield None, [], {"project":project_id, "installed":True, "_stagedGame":{}}, self.root
+        with patch.object(server, "prepared_import", encoded):
+            result = server.handle_api("install", dict(id=project["id"], revision=3, job=key, castMapping=mapping), {})
+            self.pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(result, {"job":key})
+        self.assertEqual(server.pending[key]["status"], "ready")
+        self.assertTrue(server.pending[key]["installed"])
+        with self.assertRaisesRegex(ValueError, "already finished"):
+            server.cancel_import(key)
+        saved_cast = json.loads((project_dir(project["id"]) / "native-cast.json").read_bytes())
+        self.assertEqual(saved_cast["mapping"], mapping)

@@ -213,6 +213,13 @@ export class Timeline {
       step => this.host.project.duration / step <= width / 90,
     ) || 60;
   }
+  resize() {
+    if (!this.host.project) return;
+    const gap = this.sizeRails();
+    if (gap !== this.tickGap && !this.root.parentElement.classList.contains("panning") &&
+        !this.root.querySelector("#timeline-track-name")) this.render();
+    else this.updatePin();
+  }
   bindZoom(slider, fit) {
     const scroller = this.root.parentElement;
     let wheelZoom = 1, lastWheel = -Infinity, anchorX, frame = 0, wheelProject;
@@ -585,6 +592,7 @@ export class Timeline {
     const start = {x: down.clientX - origin.left, y: down.clientY - origin.top};
     const events = new AbortController(), listen = {signal: events.signal};
     let dragging = false, box, point = down;
+    if (pan) scroller.classList.add("panning");
     const move = event => {
       if (event.pointerId !== pointer) return;
       point = event;
@@ -592,7 +600,6 @@ export class Timeline {
       if (!dragging && Math.hypot(dx, dy) < 4) return;
       dragging = true;
       if (panBy) {
-        scroller.classList.add("panning");
         panBy(dx, dy);
       } else if (down.pointerType !== "touch") {
         if (!box) box = new CueMarquee(root, start, down.ctrlKey || down.metaKey);
@@ -605,6 +612,8 @@ export class Timeline {
       box?.remove();
       scroller.classList.remove("panning");
       if (root.hasPointerCapture(pointer)) root.releasePointerCapture(pointer);
+      // Changing the ruler density can rebuild its DOM. Finish the pan before doing that.
+      if (pan) requestAnimationFrame(() => this.resize());
     };
     this.cancelGesture = finish;
     scroller.focus({preventScroll: true});
