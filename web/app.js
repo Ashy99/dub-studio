@@ -258,6 +258,67 @@ function selectTrack(id, event) {
   render();
   $("sequence").querySelector('[data-track-select="' + CSS.escape(id) + '"]')?.focus({preventScroll: true});
 }
+function renameTrack(id) {
+  const project = p, role = project?.roles.find(r => r.id === id);
+  if (!role || recordingBusy) return;
+  selectTrack(id, {});
+  const button = $("sequence").querySelector('[data-track-select="' + CSS.escape(id) + '"]');
+  const input = document.createElement("input");
+  input.id = "timeline-track-name";
+  input.className = "text";
+  input.type = "text";
+  input.autocomplete = "off";
+  input.value = role.name;
+  input.setAttribute("aria-label", "Track name");
+  input.title = "Enter to save, Escape to cancel";
+  button.before(input);
+  button.hidden = true;
+  input.focus({preventScroll:true});
+  input.select();
+
+  let finished = false;
+  function finish(save, returnFocus) {
+    if (finished) return;
+    const name = input.value.trim().replace(/\s+/gu, " ");
+    const changed = save && p === project && input.value !== role.name && name !== role.name;
+    let error = "";
+    if (changed && (!name || [...name].length > 80)) error = "Enter a track name of 1 to 80 characters.";
+    else if (changed && p.roles.some(r => r.id !== id && castSpelling(r.name) === castSpelling(name)))
+      error = "Another track already uses that name.";
+    if (error && returnFocus) {
+      input.setCustomValidity(error);
+      input.reportValidity();
+      return;
+    }
+    finished = true;
+    button.hidden = false;
+    input.remove();
+    if (changed && !error) {
+      const before = snapshot(), previous = role.name;
+      role.name = name;
+      delete role.detectedName;
+      rememberUndo(before);
+      markChanged();
+      // Keep the next pointer target and any in-progress gesture in the DOM on blur.
+      timeline.updateTrackName(id, previous, name);
+      if (view === "line" && selectedTrackIds.size === 1 && selectedTrackIds.has(id))
+        $("inspect-body").querySelector("h3").textContent = name;
+      $("undo").disabled = false;
+      $("redo").disabled = true;
+      captionCache = "";
+      position();
+    } else if (error) status(error + " Kept the previous name.");
+    if (returnFocus && button.isConnected) button.focus({preventScroll:true});
+  }
+  input.oninput = () => input.setCustomValidity("");
+  input.onblur = () => finish(true, false);
+  input.onkeydown = event => {
+    if (event.isComposing || !["Escape", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    finish(event.key === "Enter", true);
+  };
+}
 function boxSelect(ids, event = {}) {
   const additive = event.ctrlKey || event.metaKey;
   if (additive && !ids.length) return;
@@ -470,6 +531,7 @@ const timeline = new Timeline($("sequence"), {
   gestureSelection,
   boxSelect,
   selectTrack,
+  renameTrack,
   commitMove,
   seek,
   newRole,
@@ -863,6 +925,15 @@ $("video").addEventListener(
 );
 $("video").addEventListener("loadedmetadata", position);
 let pendingPlay = null;
+function pauseMainForPreview() {
+  if (audio.playing || pendingPlay) {
+    pendingPlay = null;
+    pause();
+  }
+}
+dialog.addEventListener("play", (event) => {
+  if (event.target.id === "marker-video") pauseMainForPreview();
+}, true);
 async function toggleMainPlayback() {
   if (pendingPlay) {
     pendingPlay = null;
@@ -930,7 +1001,10 @@ $("mix-tab").onclick = () => {
   inspector();
 };
 timeline.bindZoom($("zoom"), $("fit"));
-new ResizeObserver(() => timeline.render()).observe($("timeline-scroll"));
+new ResizeObserver(() => {
+  if ($("timeline-track-name")) timeline.sizeRails();
+  else timeline.render();
+}).observe($("timeline-scroll"));
 function toggleTrackMix(key) {
   const tracks = p.roles.filter(r => selectedTrackIds.has(r.id));
   if (!tracks.length) return;
@@ -970,6 +1044,9 @@ document.addEventListener("keydown", (e) => {
     else deleteSelectedClips();
   } else if (onTimeline && k === "escape") {
     boxSelect([]);
+  } else if (onTimeline && k === "f2" && (e.target.closest("[data-track-select]") || selectedTrackIds.size === 1)) {
+    e.preventDefault();
+    renameTrack(e.target.closest("[data-track-select]")?.dataset.trackSelect || selectedTrackIds.values().next().value);
   } else if (onTimeline && selectedTrackIds.size && (k === "m" || k === "s")) {
     e.preventDefault();
     if (!e.repeat) toggleTrackMix(k === "m" ? "mute" : "solo");
@@ -1577,10 +1654,7 @@ function stopTrackPreview() {
 }
 async function playTrackPreview(project, track, button) {
   if (recordingBusy) throw Error("Finish recording before previewing a voice.");
-  if (audio.playing || pendingPlay) {
-    pendingPlay = null;
-    pause();
-  }
+  pauseMainForPreview();
   if (trackPreview?.button !== button) {
     stopTrackPreview();
     const sample = new Audio(media(project, "guide.wav") + "#t=" + track.start + "," + track.end);

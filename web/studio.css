@@ -568,6 +568,7 @@ textarea {
 .track-select {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   flex: 1;
   gap: 5px;
   min-width: 0;
@@ -579,6 +580,17 @@ textarea {
   text-align: left;
 }
 .track-select:hover:enabled { background: var(--surface2); }
+.track-select .name { flex: 0 1 auto; cursor: text; }
+.track-select .name:hover { text-decoration: underline; text-underline-offset: 3px; }
+#timeline-track-name {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 3px 4px;
+  min-height: 28px;
+  font: inherit;
+  user-select: text;
+}
 .track-selected .track-head {
   background: #302c43;
   box-shadow: inset 3px 0 var(--lav);

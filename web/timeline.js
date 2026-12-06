@@ -29,6 +29,8 @@ export const timeLabel = (sec, precise = true) => {
 };
 export const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 export const round = (n) => Math.round(n * 1000) / 1000;
+const trackTitle = name => name + " · Click the name to rename or the swatch to select";
+const overlapLabel = (step, name) => "Show " + (step < 0 ? "earlier" : "later") + " overlap rows for " + name;
 export function wave(data, color) {
   if (!data?.length) return "";
   const values =
@@ -154,6 +156,26 @@ export class Timeline {
     else if (top + SLOT_STEP > rail.scrollTop + rail.clientHeight)
       rail.scrollTop = top - SLOT_STEP;
   }
+  updateTrackName(id, previousName, name) {
+    const rail = this.rails.get(id);
+    if (!rail || previousName === name) return;
+    const head = rail.previousElementSibling, button = head.querySelector("[data-track-select]");
+    head.setAttribute("aria-label", name + " track controls");
+    button.querySelector(".name").textContent = name;
+    button.title = trackTitle(name);
+    button.setAttribute("aria-label", "Select " + name + " track");
+    rail.setAttribute("aria-label", name);
+    for (const control of head.querySelectorAll("[data-mix]"))
+      control.title = (control.dataset.mix === "mute" ? "Mute " : "Solo ") + name;
+    for (const control of head.querySelectorAll("[data-slot-step]")) {
+      control.title = overlapLabel(Number(control.dataset.slotStep), name);
+      control.setAttribute("aria-label", control.title);
+    }
+    // Leave every cue element in place so a pointerdown arriving on blur keeps its target.
+    const prefix = previousName + " · ";
+    for (const cue of rail.querySelectorAll("[data-cue]"))
+      if (cue.title.startsWith(prefix)) cue.title = name + cue.title.slice(previousName.length);
+  }
   railPercent(e, rail) {
     const b = rail.getBoundingClientRect();
     return clamp((e.clientX - b.left) / b.width, 0, 1);
@@ -221,6 +243,11 @@ export class Timeline {
   }
   render() {
     this.cancelGesture?.();
+    const active = document.activeElement;
+    const editingTrack = this.root.contains(active) && active.matches(".track-head input")
+      ? active.parentElement.querySelector("[data-track-select]")?.dataset.trackSelect : null;
+    // Relaying blur before DOM replacement lets the editor save even when wheel zoom redraws the ruler.
+    if (editingTrack) active.blur();
     const p = this.host.project;
     if (!p) {
       this.rails.clear();
@@ -238,8 +265,8 @@ export class Timeline {
         '<span class="tick" ' + l + ">" + timeLabel(s, gap < 1) + "</span>";
     }
     const scroll = new Map();
-    const focusedTrack = this.overlaps.projectId === p.id && this.root.contains(document.activeElement)
-      ? document.activeElement.dataset.trackSelect : null;
+    const focusedTrack = this.overlaps.projectId === p.id
+      ? editingTrack || (this.root.contains(active) && active.dataset.trackSelect) : null;
     if (this.overlaps.projectId === p.id)
       for (const [role, rail] of this.rails) scroll.set(role, rail.scrollTop);
     this.overlaps.update(p);
@@ -339,18 +366,20 @@ export class Timeline {
         label[0] +
         "</button>";
       const trackSelected = this.host.selectedTrackIds.has(r.id);
+      const overlapButton = step => {
+        const label = esc(overlapLabel(step, r.name));
+        return '<button data-slot-step="' + step + '" title="' + label + '" aria-label="' + label + '">' + icon("arrow") + '</button>';
+      };
       html +=
         '<div class="lane character-lane' + (trackSelected ? " track-selected" : "") + '" style="--role:' +
         color +
-        '"><div class="track-head"><button type="button" class="track-select" data-track-select="' +
+        '"><div class="track-head" role="group" aria-label="' + esc(r.name) + ' track controls"><button type="button" class="track-select" data-track-select="' +
         esc(r.id) + '" aria-pressed="' + trackSelected + '" aria-label="Select ' + esc(r.name) +
-        ' track" title="' + esc(r.name) + '"><i class="swatch"></i><span class="name">' +
+        ' track" title="' + esc(trackTitle(r.name)) + '"><i class="swatch"></i><span class="name">' +
         esc(r.name) + "</span></button>" +
         attribute("mute", "Mute") +
         attribute("solo", "Solo") +
-        (levels > 2 ? '<div class="slot-nav"><button data-slot-step="-1" title="Show earlier overlap rows" aria-label="Show earlier overlap rows for ' +
-          esc(r.name) + '">' + icon("arrow") + '</button><span></span><button data-slot-step="1" title="Show later overlap rows" aria-label="Show later overlap rows for ' +
-          esc(r.name) + '">' + icon("arrow") + '</button></div>' : "") +
+        (levels > 2 ? '<div class="slot-nav">' + overlapButton(-1) + '<span></span>' + overlapButton(1) + '</div>' : "") +
         '</div><div class="rail" data-role="' +
         esc(r.id) +
         '" aria-label="' + esc(r.name) + '"><div aria-hidden="true" class="slot-depth" style="height:' +
@@ -411,7 +440,8 @@ export class Timeline {
       if (this.host.recording) return;
       const mix = e.target.closest("[data-mix]"),
         stem = e.target.closest("[data-stem]"),
-        track = e.target.closest("[data-track-select]");
+        track = e.target.closest("[data-track-select]") ||
+          (e.target.matches(".character-lane .track-head") && e.target.querySelector("[data-track-select]"));
       if (mix)
         this.host.change((p) => {
           const r = p.roles.find((r) => r.id === mix.dataset.id);
@@ -422,7 +452,12 @@ export class Timeline {
           p[stem.dataset.stem] = p[stem.dataset.stem] > 0 ? 0 : 1;
         });
       else if (e.target.closest("[data-add-role]")) this.host.newRole();
-      else if (track) this.host.selectTrack(track.dataset.trackSelect, e);
+      else if (track) {
+        const nameClick = e.detail === 1 && e.button === 0 && e.target.closest(".track-select .name");
+        if (nameClick && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
+          this.host.renameTrack(track.dataset.trackSelect);
+        else this.host.selectTrack(track.dataset.trackSelect, e);
+      }
       else if (e.detail === 0 && e.target.closest("[data-cue]"))
         this.host.gestureSelection(e.target.closest("[data-cue]").dataset.cue, e);
     };
@@ -431,6 +466,7 @@ export class Timeline {
         p = this.host.project;
       if (!p || !e.isPrimary || this.host.recording || this.cancelGesture) return;
       suppressClick = false;
+      if (e.target.closest(".track-head input")) return;
       const pan = e.pointerType !== "touch" && (e.button === 1 || (e.button === 0 && e.shiftKey));
       if (pan && (rail || e.target.closest(".track-head"))) {
         e.preventDefault();
