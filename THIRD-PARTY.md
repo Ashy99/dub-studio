@@ -1,0 +1,9 @@
+# Dependencies and model sources
+
+The Windows bundle is built using [Python](https://www.python.org/), [PyInstaller](https://pyinstaller.org/), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [NumPy](https://numpy.org/), [PyAV](https://pyav.org/), [SoundFile and libsndfile](https://python-soundfile.readthedocs.io/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [CTranslate2](https://github.com/OpenNMT/CTranslate2), [ONNX Runtime](https://onnxruntime.ai/) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). See the versioned requirements and each upstream distribution for its applicable notices. License files from the installed runtime packages are collected in the Windows release.
+
+The app can use installed FFmpeg/ffprobe and a supported Node.js or Deno runtime. If needed it fetches the hash-pinned [FFmpeg essentials build](https://github.com/GyanD/codexffmpeg/releases/tag/8.0.1) and [Deno runtime](https://github.com/denoland/deno/releases/tag/v2.9.8). These downloads are independent from the executable. Code references and SHA-256 checks are in `studio/tooling.py`.
+
+Model sources: [Spleeter two-stem ONNX models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/source-separation-models), [speaker segmentation](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models), [speaker embeddings](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models), and [Whisper checkpoints](https://huggingface.co/Systran). The checkpoint publishers maintain the model terms. Model weights download into local caches when those features are selected.
+
+DM Sans is bundled under the SIL Open Font License in `web/fonts/OFL.txt`. The Night Relay sample is original to this prototype. Its production method is documented in `demo/README.md`. Dub Night Live is developed by Dubster Games. This repository is an independent feature prototype.

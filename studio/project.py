@@ -1,0 +1,267 @@
+from pathlib import Path
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import uuid
+import unicodedata
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = Path(
+    os.environ.get("DUBSTUDIO_HOME")
+    or (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DubStudio")
+)
+DEFAULT_LIBRARY = (
+    Path("D:/youtube/Dub Studio")
+    if Path("D:/").exists()
+    else Path.home() / "Videos" / "Dub Studio"
+)
+
+
+def library():
+    if root := os.environ.get("DUBSTUDIO_LIBRARY"):
+        return Path(root)
+    try:
+        return Path((APP / "library.txt").read_text(encoding="utf8"))
+    except FileNotFoundError:
+        return DEFAULT_LIBRARY
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def role(name):
+    return dict(id=uid(), name=name[:80], gain=1, mute=False, solo=False)
+
+
+def cue(start, end, text, who, review=False):
+    return dict(
+        id=uid(),
+        start=round(start, 3),
+        end=round(end, 3),
+        text=text,
+        role=who,
+        review=review,
+        takes=[],
+        active=None,
+    )
+
+
+def unnamed_tracks(project):
+    """Pair each still-unnamed speaker with a voiced cue for the naming dialog."""
+    tracks = []
+    for item in project["roles"]:
+        if item.get("detectedName") != item["name"]:
+            continue
+        examples = sorted(
+            (
+                c
+                for c in project["cues"]
+                if c["role"] == item["id"] and c["text"].strip()
+            ),
+            key=lambda c: (c.get("review", False), c["start"]),
+        )
+        if not examples:
+            continue
+        # A solo excerpt is easier to identify in the shared vocal guide.
+        line = next(
+            (
+                c
+                for c in examples
+                if not any(
+                    other["role"] != item["id"]
+                    and c["start"] < other["end"]
+                    and other["start"] < c["end"]
+                    for other in project["cues"]
+                )
+            ),
+            examples[0],
+        )
+        tracks.append(
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "text": line["text"],
+                "start": line["start"],
+                "end": line["end"],
+            }
+        )
+    return tracks
+
+
+def apply_track_names(project, names):
+    eligible = {item["id"] for item in unnamed_tracks(project)}
+    if not isinstance(names, dict) or not names.keys() <= eligible:
+        raise ValueError("Only unidentified tracks in this import can be named.")
+    updates = {}
+    roles = {item["id"]: item for item in project["roles"]}
+    for key, value in names.items():
+        if not isinstance(value, str) or len(value.strip()) > 80:
+            raise ValueError("Enter a track name of up to 80 characters.")
+        value = value.strip()
+        if value and value != roles[key]["name"]:
+            updates[key] = value
+    final = [updates.get(key, item["name"]).casefold() for key, item in roles.items()]
+    if any(final.count(name.casefold()) > 1 for name in updates.values()):
+        raise ValueError("Give each track a distinct character name.")
+    for key, value in updates.items():
+        roles[key]["name"] = value
+        roles[key].pop("detectedName")
+    return bool(updates)
+
+
+def apply_voice_cast(project, assignments):
+    """Combine identified speaker fragments, retaining all cues and their takes."""
+
+    def normalized(name):
+        return unicodedata.normalize("NFKC", " ".join(name.split())).casefold()
+
+    roles = {r["id"]: r for r in project["roles"]}
+    eligible = {r["id"] for r in unnamed_tracks(project)}
+    if not isinstance(assignments, dict) or not assignments.keys() <= eligible:
+        raise ValueError("Only unidentified voices can be assigned here.")
+    named = {key: r for key, r in roles.items() if r.get("detectedName") != r["name"]}
+    by_name = {}
+    for key, r in named.items():
+        by_name.setdefault(normalized(r["name"]), []).append(key)
+    kept_labels = {
+        normalized(r["name"])
+        for key, r in roles.items()
+        if key not in assignments and key not in named
+    }
+    destinations = {}
+    new_names = {}
+    # For a new character, keep its first assigned lane as the destination.
+    # Selecting an existing cast member always keeps that member's mixer settings.
+    for key in roles:
+        if key not in assignments:
+            continue
+        target = assignments[key]
+        if isinstance(target, dict) and set(target) == {"role"}:
+            dest = target["role"]
+            if not isinstance(dest, str) or dest not in named:
+                raise ValueError("Choose a character from the current cast.")
+        elif (
+            isinstance(target, dict)
+            and set(target) == {"name"}
+            and isinstance(target["name"], str)
+        ):
+            name = " ".join(target["name"].split())
+            if not 1 <= len(name) <= 80:
+                raise ValueError("Enter a character name of up to 80 characters.")
+            fold = normalized(name)
+            matches = by_name.get(fold, [])
+            if len(matches) > 1:
+                raise ValueError(
+                    "Several tracks already have that name. Select the intended character from the cast."
+                )
+            if matches:
+                dest = matches[0]
+            else:
+                if fold in kept_labels:
+                    raise ValueError(
+                        f"“{name}” is also the label of an unassigned voice. Give the character a distinct name."
+                    )
+                dest = key
+                new_names[key] = name
+                by_name[fold] = [dest]
+        else:
+            raise ValueError(
+                "Choose an existing character or enter a new character name."
+            )
+        destinations[key] = dest
+    for key, name in new_names.items():
+        roles[key]["name"] = name
+        roles[key].pop("detectedName", None)
+    for c in project["cues"]:
+        if c["role"] in destinations:
+            c["role"] = destinations[c["role"]]
+    project["roles"] = [
+        r for key, r in roles.items() if destinations.get(key, key) == key
+    ]
+    return bool(destinations)
+
+
+def project_dir(key):
+    if not re.fullmatch(r"[a-f0-9]{32}", str(key)):
+        raise ValueError("Invalid project ID.")
+    # An isolated import writes its new project under its own staging folder.
+    # The selected library remains available for cast presets and local media.
+    return Path(os.environ.get("DUBSTUDIO_PROJECT_STAGE") or library()) / key
+
+
+def load(key):
+    return json.loads((project_dir(key) / "project.json").read_text(encoding="utf8"))
+
+
+def number(value, lo, hi):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not lo <= value <= hi
+    ):
+        raise ValueError(f"Expected a number between {lo} and {hi}.")
+    return value
+
+
+def save(p):
+    directory = project_dir(p["id"])
+    duration = number(p["duration"], 0.01, 150.1)
+    role_ids = {r["id"] for r in p["roles"]}
+    if len(role_ids) != len(p["roles"]) or not 1 <= len(role_ids) <= 64:
+        raise ValueError("A project needs 1–64 distinct character tracks.")
+    for r in p["roles"]:
+        if not r["name"].strip() or len(r["name"]) > 80:
+            raise ValueError("Enter a character name (up to 80 characters).")
+        number(r["gain"], 0, 2)
+    if len(p["cues"]) > 2000 or len({c["id"] for c in p["cues"]}) != len(p["cues"]):
+        raise ValueError("Invalid cue list.")
+    for c in p["cues"]:
+        number(c["start"], 0, duration)
+        number(c["end"], c["start"] + 0.009, duration)
+        if c["role"] not in role_ids or len(c["text"]) > 4000:
+            raise ValueError("Invalid cue.")
+        if c["active"] is not None and not any(
+            t["file"] == c["active"] for t in c["takes"]
+        ):
+            raise ValueError("Select an available take.")
+        for take in c["takes"]:
+            if (
+                not re.fullmatch(r"take-[a-f0-9]{32}\.wav", take["file"])
+                or not (directory / take["file"]).is_file()
+            ):
+                raise ValueError("The take file is missing.")
+            number(take.get("offset", 0), 0, 300)
+    number(p["backing"], 0, 1)
+    number(p["guide"], 0, 1)
+    temp = directory / ("." + uid() + ".tmp")
+    temp.write_text(json.dumps(p, ensure_ascii=False, indent=2), encoding="utf8")
+    os.replace(temp, directory / "project.json")
+
+
+def tool(name):
+    bundled = Path(sys.executable).parent
+    paths = [
+        bundled / "tools" / (name + ".exe"),
+        ROOT / "tools" / (name + ".exe"),
+        APP / "tools" / (name + ".exe"),
+    ]
+    if found := shutil.which(name):
+        paths.append(Path(found))
+    base = (
+        Path(os.environ.get("LOCALAPPDATA", "."))
+        / "ScreenPaint"
+        / "tools"
+        / "clip-engine"
+    )
+    paths.extend(base.glob("*/bin/" + name + ".exe"))
+    for file in paths:
+        if file.is_file():
+            return str(file)
+    raise RuntimeError(
+        f"{name} is unavailable. Retry media setup with a network connection, or place {name}.exe in the app's tools folder."
+    )

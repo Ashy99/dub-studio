@@ -1,0 +1,835 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs, unquote
+import copy
+import json
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from functools import lru_cache
+from .import_worker import ImportCancelled, prepared_import
+from . import speaker_preview
+
+from .project import (
+    ROOT,
+    APP,
+    apply_track_names,
+    apply_voice_cast,
+    library,
+    load,
+    project_dir,
+    role,
+    save,
+    uid,
+    unnamed_tracks,
+)
+
+log = logging.getLogger("dubstudio")
+lock = threading.RLock()
+dialog_lock = threading.Lock()
+pending = {}
+import_requests = {}
+BUSY_STATUSES = {"queued", "working", "cancelling"}
+windows = set()
+executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Dub media")
+TOKEN = secrets.token_urlsafe(32)
+HTML = ROOT / "web"
+
+
+def command(*args):
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, str(ROOT / "app.py"), *args]
+
+
+def open_browser(url):
+    choices = [
+        Path(os.environ.get(k, "."))
+        / "Microsoft"
+        / "Edge"
+        / "Application"
+        / "msedge.exe"
+        for k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
+    ]
+    edge = next((x for x in choices if x.is_file()), None)
+    if edge:
+        subprocess.Popen(
+            [
+                str(edge),
+                "--app=" + url,
+                "--no-first-run",
+                "--user-data-dir=" + str(APP / "browser"),
+            ],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    else:
+        webbrowser.open(url)
+
+
+def dialog(kind):
+    with dialog_lock:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temp:
+            answer = Path(temp) / "selection.txt"
+            r = subprocess.run(
+                command("--dialog", kind, str(answer)),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode:
+                raise ValueError("The file picker could not open.")
+            return answer.read_text(encoding="utf8")
+
+
+@dataclass
+class ImportRequest:
+    options: dict
+    saved_draft: bool = False
+    stop: threading.Event = field(default_factory=threading.Event)
+    preview: speaker_preview.Preview | None = None
+
+
+def cancel_import(key):
+    with lock:
+        current = pending.get(key, {})
+        request = import_requests.get(key)
+        # Name review survives a restart. An older draft may have no source
+        # settings, but can still finish through the regular naming flow.
+        if request is None and (not current or current.get("nameTracks")):
+            try:
+                project = load(key)
+            except FileNotFoundError:
+                project = {}
+            review = project.get("trackNameReview")
+            if review and "options" in review:
+                current = pending.setdefault(key, track_review_job(project, review))
+                request = import_requests[key] = ImportRequest(
+                    review["options"], saved_draft=True
+                )
+        if not request or not (current.get("canCancel") or current.get("canEdit")):
+            raise ValueError(
+                "This import has already finished. Check its result in the queue."
+            )
+        if current.get("canCancel") or current.get("nameTracks"):
+            if request.saved_draft:
+                clear_track_review(key)
+            request.stop.set()
+            stopping = current["status"] == "working"
+            if request.preview and not stopping:
+                request.preview.stop.set()
+            current.pop("nameTracks", None)
+            current.update(
+                status="cancelling" if stopping else "cancelled",
+                message="Stopping this import…" if stopping else "Import cancelled.",
+                canCancel=False,
+                canEdit=True,
+            )
+        return {"options": copy.deepcopy(request.options)}
+
+
+def job(fn, title, *, key=None, before_queue=None, import_request=None):
+    key = key or uid()
+    with lock:
+        if sum(j["status"] in BUSY_STATUSES for j in pending.values()) >= 10:
+            raise ValueError("There are ten jobs waiting. Try again when one finishes.")
+        if before_queue:
+            before_queue()
+        pending[key] = dict(
+            id=key, status="queued", message=title, title=title, seconds=0
+        )
+        if import_request:
+            import_requests[key] = import_request
+            options = import_request.options
+            source = str(options.get("source", ""))
+            label = options.get("sourceTitle") or (
+                source if "://" in source else Path(source).name
+            )
+            pending[key].update(canCancel=True, sourceLabel=str(label)[:250])
+            if options.get("identify", True):
+                pending[key]["speakerCount"] = options.get("speakerCount")
+        for old in list(pending)[:-50]:
+            if pending[old]["status"] in ("ready", "failed", "attention", "cancelled"):
+                del pending[old]
+                import_requests.pop(old, None)
+
+    def report(message):
+        with lock:
+            if not import_request or not import_request.stop.is_set():
+                pending[key]["message"] = str(message)[:1200]
+
+    def worker():
+        started = time.monotonic()
+        with lock:
+            if import_request and import_request.stop.is_set():
+                return
+            current = pending[key]
+            current["status"] = "working"
+        try:
+            result = {"status": "ready", **fn(report)}
+        except ImportCancelled:
+            result = {"status": "cancelled", "message": "Import cancelled."}
+        except Exception as e:
+            log.exception("Media job failed")
+            result = {"status": "failed", "message": str(e)[-1400:] or type(e).__name__}
+        with lock:
+            if import_request:
+                if import_request.preview:
+                    import_request.preview.stop.set()
+                    import_request.preview = None
+                if import_request.stop.is_set():
+                    errors = [result["message"]] if result.get("status") == "failed" else []
+                    result = {
+                        "status": "cancelled",
+                        "message": "Import cancelled.",
+                        "canEdit": True,
+                    }
+                    if errors:
+                        result["warnings"] = errors
+                elif import_requests.get(key) is import_request:
+                    import_requests.pop(key, None)
+                current["canCancel"] = False
+            current.update(result, seconds=round(time.monotonic() - started, 1))
+
+    executor.submit(worker)
+    return {"job": key}
+
+
+def open_demo():
+    source = ROOT / "demo"
+    p = json.loads((source / "project.json").read_text(encoding="utf8"))
+    directory = project_dir(p["id"])
+    with lock:
+        if not (directory / "project.json").is_file():
+            directory.mkdir(parents=True, exist_ok=True)
+            for f in source.iterdir():
+                if f.suffix.lower() in (".mp4", ".wav"):
+                    shutil.copyfile(f, directory / f.name)
+            save(p)
+    return {"id": p["id"]}
+
+
+@lru_cache(maxsize=256)
+def project_summary(file, modified_ns):
+    p = json.loads(file.read_text(encoding="utf8"))
+    return {k: p[k] for k in ("id", "title", "duration", "trackNameReview") if k in p}
+
+
+def inventory():
+    root = library()
+    root.mkdir(parents=True, exist_ok=True)
+    projects = []
+    reviews = {}
+    for file in sorted(
+        root.glob("*/project.json"), key=lambda x: x.stat().st_mtime, reverse=True
+    ):
+        if not re.fullmatch(r"[0-9a-f]{32}", file.parent.name):
+            continue
+        try:
+            p = project_summary(file, file.stat().st_mtime_ns).copy()
+            review = p.pop("trackNameReview", None)
+            if review:
+                reviews[p["id"]] = track_review_job(p, review)
+            projects.append(p)
+        except (OSError, KeyError, ValueError):
+            continue
+    with lock:
+        # Saved reviews reappear after a restart or a return to this library.
+        reviews.update(
+            {
+                k: v
+                for k, v in pending.items()
+                if not v.get("nameTracks") or k in reviews
+            }
+        )
+        jobs = copy.deepcopy(list(reviews.values()))
+    return dict(projects=projects, jobs=jobs, folder=str(root))
+
+
+def safe_save(p):
+    # Media identity comes from the importer. Only the editing surface can change.
+    with lock:
+        original = load(p["id"])
+        if "revision" in p and p["revision"] != original.get("revision", 0):
+            raise ValueError(
+                "This project changed in another window. Reopen the project to continue."
+            )
+        for k in ("roles", "cues", "guide", "backing"):
+            original[k] = p[k]
+        original["revision"] = original.get("revision", 0) + 1
+        save(original)
+    return {"ok": True, "revision": original["revision"]}
+
+
+def name_draft_voices(project, cast, report):
+    """Optional one-click naming. Source-provided roles always take precedence."""
+    from .cast import suggest
+
+    by_name = {r["name"].casefold(): r for r in project["roles"]}
+    anonymous = {r["id"] for r in unnamed_tracks(project)}
+    eligible = {
+        c["id"]: c
+        for c in project["cues"]
+        if c["role"] in anonymous and c["text"].strip()
+    }
+    if not eligible:
+        return
+    report("Asking Codex to name the detected voices")
+    prior_revision = project.get("revision", 0)
+    suggestions = suggest(project, cast)["assignments"]
+    changed = False
+    for assignment in suggestions:
+        cue = eligible.pop(assignment["cue"], None)
+        name = assignment["name"].strip()
+        if not cue or not name:
+            continue
+        target = by_name.get(name.casefold())
+        if not target:
+            if len(project["roles"]) >= 64:
+                continue
+            target = role(name)
+            by_name[name.casefold()] = target
+            project["roles"].append(target)
+        if cue["role"] != target["id"]:
+            cue["role"] = target["id"]
+            cue["review"] = True
+            changed = True
+    if changed:
+        project["revision"] = prior_revision
+        safe_save(project)
+
+
+def stage_game_import(project, report, stage_dir, staging_error=None):
+    if stage_dir is None and not staging_error:
+        staging_error = (
+            "Open Dub Night Live and enter MAKE once, then retry installation."
+        )
+    return install_project(
+        project, report, stage_dir=stage_dir, staging_error=staging_error
+    )
+
+
+def install_project(
+    project, report, mapping=None, *, stage_dir=None, staging_error=None
+):
+    base = {"project": project["id"], "title": project["title"]}
+    warnings = []
+    try:
+        from .game_cast import preflight, save_mapping
+        from .native import install
+        from .tooling import ensure
+
+        cast = preflight(project, mapping)
+        if not cast["sources"]:
+            return {
+                **base,
+                "status": "attention",
+                "message": "No timed words were detected. Open the Studio draft to add a line.",
+            }
+        if not cast["fits"]:
+            return {
+                **base,
+                "status": "attention",
+                "mapCast": True,
+                "message": f"Choose up to {cast['limit']} game characters for {project['title']}.",
+            }
+        if mapping is not None:
+            # Keep a confirmed cast available when encoding or copying needs a retry.
+            try:
+                save_mapping(project, mapping)
+            except OSError as exc:
+                warnings.append(f"Cast choices apply to this install only. {exc}")
+        ensure(report)
+        if staging_error:
+            raise ValueError(staging_error)
+        result = install(
+            project,
+            report,
+            cast_mapping=cast["mapping"],
+            stage_dir=stage_dir,
+        )
+        warnings.extend(result.get("warnings", []))
+        return {
+            **base,
+            "installed": True,
+            **({"_stagedGame": result} if stage_dir is not None else {}),
+            "warnings": warnings,
+            "message": f"{result['title']} · {result['characters']} characters, {result['lines']} lines. "
+            "Open Dub Night Live → Clips → My Library.",
+        }
+    except Exception as exc:
+        log.exception("Playable map installation failed")
+        return {
+            **base,
+            "status": "failed",
+            "retryInstall": True,
+            "warnings": warnings,
+            "message": f"Studio project saved. Game installation failed. {exc}"[:1400],
+        }
+
+
+def track_review_job(project, review):
+    result = {
+        "id": project["id"],
+        "project": project["id"],
+        "title": project["title"],
+        "status": "attention",
+        "nameTracks": True,
+        "canEdit": "options" in review,
+        "install": review["install"],
+        "warnings": review["warnings"],
+        "message": f"Name the unidentified tracks in {project['title']}.",
+    }
+    if "options" in review:
+        result["sourceLabel"] = project["title"]
+        if review["options"].get("identify", True):
+            result["speakerCount"] = review["options"].get("speakerCount")
+    return result
+
+
+def finish_import(project, install, warnings, report):
+    result = (
+        install_project(project, report)
+        if install
+        else {"project": project["id"], "message": "Clip ready to open"}
+    )
+    if warnings:
+        result.setdefault("warnings", []).extend(warnings)
+    return result
+
+
+def wants_track_review(project, options):
+    return options.get("reviewTrackNames") is True and bool(unnamed_tracks(project))
+
+
+def publish_game_result(result, game_stage, warnings):
+    from .native import publish_staged_install
+
+    game = result.pop("_stagedGame", None)
+    if game:
+        try:
+            publish_staged_install(game_stage, game)
+        except OSError as exc:
+            log.exception("Could not publish staged map")
+            result.update(
+                status="failed",
+                installed=False,
+                retryInstall=True,
+                message=f"Studio project saved. Game installation failed. {exc}"[:1400],
+            )
+    if warnings:
+        result.setdefault("warnings", []).extend(warnings)
+    return result
+
+
+def begin_publication(key, request):
+    # Called holding the queue lock so cancellation and commit cannot both win.
+    if request.stop.is_set():
+        raise ImportCancelled()
+    pending[key]["canCancel"] = False
+
+
+def prepare_job(data):
+    key = uid()
+    data = copy.deepcopy(data)
+    preview_id = data.pop("speakerPreview", None)
+    request = ImportRequest(data)
+    if preview_id:
+        request.preview = speaker_preview.claim(preview_id, data)
+    install = data.get("install") is True
+
+    def run(report):
+        reuse = {"preview_dir": request.preview.directory} if request.preview else {}
+        with prepared_import(data, key, report, request.stop, **reuse) as staged:
+            directory, warnings, result, game_stage = staged
+            # Cancellation and publishing are mutually exclusive. All encoding
+            # and inference have finished before either library is touched.
+            with lock:
+                begin_publication(key, request)
+                directory.rename(project_dir(key))
+                project = load(key)
+                if wants_track_review(project, data):
+                    review = {
+                        "install": install,
+                        "warnings": warnings,
+                        "options": request.options,
+                    }
+                    project["trackNameReview"] = review
+                    save(project)
+                    return track_review_job(project, review)
+                if not install:
+                    return finish_import(project, False, warnings, report)
+                return publish_game_result(result, game_stage, warnings)
+
+    try:
+        return job(run, "Creating a playable map" if install else "Preparing clip",
+                   key=key, import_request=request)
+    except Exception:
+        if request.preview:
+            speaker_preview.unclaim(request.preview)
+        raise
+
+
+def clear_track_review(key):
+    # Preserve changes made in the editor since the import started.
+    latest = load(key)
+    if latest.pop("trackNameReview", None) is not None:
+        save(latest)
+
+
+def track_names_action(route, data):
+    with lock:
+        from_editor = "project" in data
+        key = data["project"] if from_editor else data["job"]
+        current = pending.get(key, {})
+        if not from_editor and current.get("namesConfirmed"):
+            if route == "confirm-track-names":
+                return {"job": key}
+            raise ValueError("This naming step has already been submitted.")
+        project = load(key)
+        review = project.get("trackNameReview")
+        if from_editor and current.get("status") in BUSY_STATUSES:
+            raise ValueError(
+                "Wait for the current import to finish before assigning voices."
+            )
+        if not review and not from_editor:
+            raise ValueError("This project has no pending naming step.")
+        revision = project.get("revision", 0)
+        if route == "track-names":
+            return {
+                "project": key,
+                "title": project["title"],
+                "install": bool(review and review["install"]),
+                "pendingReview": bool(review),
+                "canEditImport": bool(review and "options" in review),
+                "revision": revision,
+                "tracks": unnamed_tracks(project),
+                "cast": [
+                    {"id": r["id"], "name": r["name"]}
+                    for r in project["roles"]
+                    if r.get("detectedName") != r["name"]
+                ],
+            }
+        if data.get("revision") != revision:
+            raise ValueError("This project changed. Reopen Name tracks to continue.")
+        if "assignments" in data:
+            changed = apply_voice_cast(project, data["assignments"])
+        else:
+            changed = apply_track_names(project, data.get("names", {}))
+        if changed:
+            project["revision"] = revision + 1
+        if not review:
+            if changed:
+                save(project)
+            return {"project": key}
+
+        request = (
+            ImportRequest(review["options"], saved_draft=True)
+            if "options" in review
+            else None
+        )
+
+        def resume(report):
+            if request and review["install"]:
+                with prepared_import(
+                    request.options, key, report, request.stop, saved_project=project
+                ) as staged:
+                    with lock:
+                        begin_publication(key, request)
+                        result = publish_game_result(
+                            staged[2], staged[3], review["warnings"]
+                        )
+                        clear_track_review(key)
+                        return result
+            # Older drafts carry naming and installation data but no import settings.
+            result = finish_import(
+                project, review["install"], review["warnings"], report
+            )
+            with lock:
+                if request:
+                    begin_publication(key, request)
+                clear_track_review(key)
+            return result
+
+        # Save accepted names before the encoder starts. If the process stops
+        # mid-install the persisted naming step allows a retry from this draft.
+        result = job(
+            resume,
+            f"Finishing {project['title']}",
+            key=key,
+            before_queue=lambda: save(project),
+            import_request=request,
+        )
+        pending[key]["namesConfirmed"] = True
+        return result
+
+
+def handle_api(route, data, query):
+    if route == "pick":
+        return {"path": dialog("file")}
+    if route == "folder":
+        with lock:
+            if any(j["status"] in BUSY_STATUSES for j in pending.values()):
+                raise ValueError("Wait for the current job before changing libraries.")
+        picked = dialog("folder")
+        if picked:
+            directory = Path(picked)
+            directory.mkdir(exist_ok=True, parents=True)
+            with lock:
+                if any(j["status"] in BUSY_STATUSES for j in pending.values()):
+                    raise ValueError(
+                        "Wait for the current job before changing libraries."
+                    )
+                (APP / "library.txt").write_text(str(directory), encoding="utf8")
+        return {"folder": str(library())}
+    if route == "demo":
+        return open_demo()
+    if route == "speaker-preview":
+        return speaker_preview.start(data)
+    if route == "discard-speaker-preview":
+        return speaker_preview.discard(data["preview"])
+    if route == "probe-source":
+        from .prepare import probe_source
+
+        return probe_source(data["source"])
+    if route == "prepare":
+        return prepare_job(data)
+    if route == "cancel-import":
+        return cancel_import(data["job"])
+    if route in ("track-names", "confirm-track-names"):
+        return track_names_action(route, data)
+    if route in ("game-cast", "install"):
+        with lock:
+            project = load(data["id"])
+        if route == "game-cast":
+            from .game_cast import preflight
+
+            fit = preflight(project)
+            return {
+                **fit,
+                "title": project["title"],
+                "targets": [
+                    {"id": r["id"], "name": r["name"]} for r in project["roles"]
+                ],
+                "revision": project.get("revision", 0),
+            }
+        if "revision" in data and data["revision"] != project.get("revision", 0):
+            raise ValueError("The project changed. Reopen the cast before installing.")
+        return job(
+            lambda report: install_project(project, report, data.get("castMapping")),
+            f"Installing {project['title']}",
+        )
+    if route == "save":
+        return safe_save(data["project"])
+    if route == "take":
+        from .audio import import_take
+        from .tooling import ensure
+
+        ensure(lambda msg: log.info(msg))
+        return import_take(query["id"][0], data)
+    if route == "export":
+        from .audio import export
+
+        p = load(data["id"])
+        kind = data["format"]
+        if kind not in ("mp4", "game"):
+            raise ValueError("Choose MP4 or game files.")
+
+        def render(report):
+            from .tooling import ensure
+
+            if kind == "mp4":
+                ensure(report)
+            path = export(p, kind, report)
+            return {"path": str(path), "message": str(path), "exported": p["id"]}
+
+        return job(
+            render, "Exporting " + ("the mix" if kind == "mp4" else "game files")
+        )
+    if route == "cast":
+        from .cast import suggest
+
+        return suggest(load(data["id"]), data.get("cast", ""))
+    if route == "reveal":
+        directory = project_dir(data["id"])
+        if not directory.is_dir():
+            raise ValueError("Project not found.")
+        exports = directory / "exports"
+        os.startfile(str(exports if exports.is_dir() else directory))
+        return {"ok": True}
+    raise ValueError("Unknown action.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # URL contains session token
+
+    def headers_for(self, code, kind, size=None):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        )
+        if size is not None:
+            self.send_header("Content-Length", str(size))
+
+    def reply(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf8")
+        self.headers_for(code, "application/json; charset=utf-8", len(data))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def route(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") != host or (origin and origin != "http://" + host):
+            raise PermissionError()
+        path = urlsplit(self.path)
+        prefix = "/" + TOKEN + "/"
+        if not path.path.startswith(prefix):
+            raise PermissionError()
+        return unquote(path.path[len(prefix) :]), parse_qs(path.query)
+
+    def stream(self, file, media=False):
+        size = file.stat().st_size
+        lo, hi = 0, size - 1
+        value = self.headers.get("Range") if media else None
+        if value:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+            if not m or not any(m.groups()):
+                return self.send_error(416)
+            if m[1]:
+                lo = int(m[1])
+                if m[2]:
+                    hi = min(hi, int(m[2]))
+            else:
+                lo = max(0, size - int(m[2]))
+            if lo > hi or hi < 0:
+                self.headers_for(416, "text/plain", 0)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+        kind = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        self.headers_for(206 if value else 200, kind, hi - lo + 1)
+        if media:
+            self.send_header("Accept-Ranges", "bytes")
+        if value:
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{size}")
+        self.end_headers()
+        with file.open("rb") as f:
+            f.seek(lo)
+            left = hi - lo + 1
+            while left:
+                chunk = f.read(min(left, 131072))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def do_GET(self):
+        try:
+            route, query = self.route()
+            if route == "api/library":
+                return self.reply(inventory())
+            if route == "api/ping":
+                return self.reply({"ok": True})
+            if route == "api/speaker-preview":
+                return self.reply(speaker_preview.status(query["id"][0]))
+            preview = re.fullmatch(r"speaker-preview/([0-9a-f]{32})/video\.mp4", route)
+            if preview:
+                return self.stream(speaker_preview.video(preview[1]), True)
+            if route == "api/project":
+                return self.reply(load(query["id"][0]))
+            if route.startswith("media/"):
+                _, key, name = route.split("/")
+                if not re.fullmatch(
+                    r"(clip\.mp4|guide\.wav|backing\.wav|take-[a-f0-9]{32}\.wav)", name
+                ):
+                    raise FileNotFoundError()
+                return self.stream(project_dir(key) / name, True)
+            file = (HTML / (route or "index.html")).resolve()
+            if not file.is_relative_to(HTML.resolve()) or not file.is_file():
+                raise FileNotFoundError()
+            self.stream(file)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+        except PermissionError:
+            self.send_error(403)
+        except (FileNotFoundError, KeyError, ValueError):
+            self.reply({"error": "File or project not found."}, 404)
+        except Exception:
+            log.exception("Read failed")
+            self.reply({"error": "Could not open this item."}, 500)
+
+    def do_POST(self):
+        try:
+            route, query = self.route()
+            if not route.startswith("api/"):
+                raise PermissionError()
+            size = int(self.headers.get("Content-Length", 0))
+            limit = 100 * 1024 * 1024 if route == "api/take" else 2 * 1024 * 1024
+            if not 0 <= size <= limit:
+                return self.reply({"error": "This file is too large."}, 413)
+            raw = self.rfile.read(size)
+            obj = raw if route == "api/take" else json.loads(raw or b"{}")
+            if route in ("api/window-open", "api/window-close"):
+                key = obj.get("window", "")
+                if not re.fullmatch(r"[a-f0-9-]{36}", key):
+                    raise ValueError("Invalid window.")
+                with lock:
+                    if route.endswith("open"):
+                        windows.add(key)
+                    else:
+                        windows.discard(key)
+                    last = not windows
+                self.reply({"ok": True})
+                if last:
+
+                    def close_after_work():
+                        time.sleep(4)
+                        while True:
+                            with lock:
+                                if windows:
+                                    return
+                                busy = any(
+                                    j["status"] in BUSY_STATUSES
+                                    for j in pending.values()
+                                )
+                            if not busy:
+                                self.server.shutdown()
+                                return
+                            time.sleep(3)
+
+                    threading.Thread(target=close_after_work, daemon=True).start()
+                return
+            if route == "api/quit":
+                with lock:
+                    if any(j["status"] in BUSY_STATUSES for j in pending.values()):
+                        raise ValueError(
+                            "A media job is running. Quit after it finishes."
+                        )
+                self.reply({"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            self.reply(handle_api(route[4:], obj, query))
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+        except PermissionError:
+            self.send_error(403)
+        except Exception as e:
+            log.exception("Action failed")
+            self.reply({"error": str(e)[:1200] or type(e).__name__}, 400)

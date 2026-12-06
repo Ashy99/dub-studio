@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#101522" />
+    <title>Dub Studio</title>
+    <link rel="icon" href="mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="studio.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="mark.svg" alt="" /><span>Dub Studio</span>
+      </div>
+      <button id="library" class="subtle">
+        <i data-icon="library"></i>Library</button
+      ><span class="bar-space"></span>
+      <button id="jobs" class="subtle" hidden>
+        <i data-icon="activity"></i><span id="jobs-name">Preparation</span>
+      </button>
+      <button id="add"><i data-icon="plus"></i>Add clip</button>
+      <button id="export" class="primary" disabled>
+        <i data-icon="export"></i>Export
+      </button>
+    </header>
+    <main>
+      <div class="project-head">
+        <div>
+          <h1 id="project-title">Dubbing studio</h1>
+          <p id="project-meta">Open a clip to start editing.</p>
+        </div>
+        <div id="save-status" aria-live="polite"></div>
+      </div>
+      <section class="desk" aria-label="Preview and line inspector">
+        <div class="monitor-panel">
+          <div class="monitor" id="monitor">
+            <video id="video" muted preload="auto" playsinline></video>
+            <div id="empty-monitor">
+              <div class="empty-mark"><img src="mark.svg" alt="" /></div>
+              <h2>Your first dub</h2>
+              <p>Start with a YouTube link or open the two-voice demo.</p>
+              <div class="buttons">
+                <button class="primary" id="empty-add">Add clip</button
+                ><button id="empty-demo">Open demo</button>
+              </div>
+            </div>
+            <div class="captions" id="captions"></div>
+          </div>
+          <div class="transport">
+            <span class="counter"
+              ><b id="clock">00:00.00</b
+              ><small id="length"> / 00:00.00</small></span
+            >
+            <div class="play-controls">
+              <button
+                id="rewind"
+                class="icon"
+                title="Back to start (Home)"
+                aria-label="Back to start"
+              >
+                <i data-icon="rewind"></i>
+              </button>
+              <button
+                id="play"
+                class="play icon"
+                title="Play / pause (Space)"
+                aria-label="Play / pause"
+              >
+                <i data-icon="play"></i>
+              </button>
+              <button
+                id="loop"
+                class="icon"
+                title="Loop selected line (L)"
+                aria-label="Loop selected line"
+                aria-pressed="false"
+              >
+                <i data-icon="loop"></i>
+              </button>
+            </div>
+            <div class="screen-controls">
+              <button
+                id="cc"
+                class="icon"
+                title="Show captions"
+                aria-label="Show captions"
+                aria-pressed="true"
+              >
+                <i data-icon="captions"></i></button
+              ><button
+                id="fullscreen"
+                class="icon"
+                title="Full screen"
+                aria-label="Full screen"
+              >
+                <i data-icon="expand"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+        <aside class="inspector">
+          <div class="inspector-tabs">
+            <button id="line-tab" aria-pressed="true">Line inspector</button
+            ><button id="mix-tab" aria-pressed="false">Mixer</button>
+          </div>
+          <div id="inspect-body" class="inspect-body"></div>
+        </aside>
+      </section>
+      <section class="timeline" aria-label="Multitrack timeline">
+        <div class="sequence-bar">
+          <h2>Timeline</h2>
+          <div class="tools">
+            <button id="new-line" title="Add a line at playhead">
+              <i data-icon="plus"></i>Line</button
+            ><button id="split" title="Split selected line at playhead (S)">
+              <i data-icon="split"></i>Split</button
+            ><button
+              id="undo"
+              class="icon"
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+            >
+              <i data-icon="undo"></i></button
+            ><button
+              id="redo"
+              class="icon"
+              title="Redo (Ctrl+Shift+Z)"
+              aria-label="Redo"
+            >
+              <i data-icon="redo"></i>
+            </button>
+          </div>
+          <span class="bar-space"></span
+          ><label class="zoom"
+            ><i data-icon="zoom"></i
+            ><input
+              type="range"
+              id="zoom"
+              aria-label="Timeline zoom"
+              min="1"
+              max="10"
+              value="1"
+              step=".25" /></label
+          ><button id="fit" class="subtle" title="Fit timeline to window">
+            Fit
+          </button>
+        </div>
+        <div class="timeline-scroll" id="timeline-scroll" tabindex="0" aria-label="Timeline tracks">
+          <div class="sequence" id="sequence"></div>
+        </div>
+      </section>
+      <footer>
+        <span id="status" role="status" aria-live="polite">Ready</span
+        ><span class="shortcuts"
+          >Ctrl-click <span>select clips</span> &nbsp; Space <span>play</span> &nbsp; S <span>split</span> &nbsp; L
+          <span>loop</span></span
+        >
+      </footer>
+    </main>
+    <dialog id="dialog">
+      <div class="dialog-head">
+        <h2 id="dialog-title"></h2>
+        <button class="icon" id="close-dialog" aria-label="Close">
+          <i data-icon="close"></i>
+        </button>
+      </div>
+      <div id="dialog-content"></div>
+    </dialog>
+    <input type="file" id="take-input" accept="audio/*,.m4a,.webm" hidden />
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

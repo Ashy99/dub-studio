@@ -1,0 +1,6 @@
+numpy==2.5.5
+soundfile==0.14.0
+faster-whisper==1.2.1
+sherpa-onnx==2.0.3
+yt-dlp[default]==2026.12.6
+-c constraints-windows.txt
