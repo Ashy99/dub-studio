@@ -312,6 +312,35 @@ function newRole(assignIds = []) {
   };
   $("role-name").focus();
 }
+function deleteVoiceTrack(id) {
+  const role = p?.roles.find(r => r.id === id);
+  if (!role || recordingBusy) return;
+  const lines = p.cues.filter(c => c.role === id);
+  const inMixer = view === "mix";
+  function remove() {
+    change(() => {
+      if (active()?.role === id && loop) {
+        loop = false;
+        audio.limit = null;
+      }
+      p.roles = p.roles.filter(r => r.id !== id);
+      p.cues = p.cues.filter(c => c.role !== id);
+      setSelection(p.cues.filter(c => selectedIds.has(c.id)).map(c => c.id), selected, selectionAnchor);
+    });
+    status("Deleted " + role.name + " voice track. Undo to restore it.");
+    (inMixer ? $("mix-add") : $("timeline-scroll")).focus({preventScroll: true});
+  }
+  if (!lines.length) return remove();
+  modal("delete-track", "Delete " + role.name + "?",
+    '<p class="hint">Remove this voice track and its ' +
+    (lines.length === 1 ? "1 line" : lines.length + " lines") +
+    ' from the timeline? Undo restores the track, lines and takes.</p>' +
+    '<div class="dialog-actions"><button id="cancel-delete-track" class="subtle">Cancel</button>' +
+    '<button id="confirm-delete-track" class="primary">Delete voice track</button></div>');
+  $("cancel-delete-track").onclick = closeModal;
+  $("confirm-delete-track").onclick = () => { closeModal(); remove(); };
+  $("cancel-delete-track").focus();
+}
 function addLine() {
   if (!p || recordingBusy) return;
   const old = active(),
@@ -319,7 +348,7 @@ function addLine() {
     end = round(Math.min(p.duration, start + 2));
   const c = {
     id: uid(),
-    role: old?.role || p.roles[0].id,
+    role: old?.role || p.roles[0]?.id,
     text: "",
     start,
     end,
@@ -328,6 +357,11 @@ function addLine() {
     active: null,
   };
   change((p) => {
+    if (!c.role) {
+      const role = createRole("Voice 1");
+      p.roles.push(role);
+      c.role = role.id;
+    }
     p.cues.push(c);
     selectOnly(c.id);
     view = "line";
@@ -386,7 +420,7 @@ const timeline = new Timeline($("sequence"), {
   seek,
   newRole,
 });
-bindTimelineMenu($("timeline-scroll"), cueId => {
+bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
   if (!p || recordingBusy || dialog.open) return null;
   if (cueId && !selectedIds.has(cueId)) {
     selectOnly(cueId);
@@ -401,6 +435,7 @@ bindTimelineMenu($("timeline-scroll"), cueId => {
     common: roles.size === 1 ? roles.values().next().value : null,
     assign: role => commitMove(ids, {role}),
     add: () => newRole(ids),
+    deleteTrack: laneId && !cueId ? () => deleteVoiceTrack(laneId) : null,
     focus: () => cueId ? focusCue(cueId) : $("timeline-scroll").focus({preventScroll:true}),
   };
 });
@@ -640,6 +675,8 @@ function renderMixer(body) {
       esc(r.name) +
       '"><div class="buttons">' +
       volume(r.gain, "gain", r.id) +
+      '<button class="icon" type="button" data-delete-role="' + esc(r.id) +
+      '" title="Delete voice track" aria-label="Delete voice track: ' + esc(r.name) + '">' + icon("trash") + '</button>' +
       "</div></div>";
   body.innerHTML =
     html +
@@ -671,6 +708,9 @@ function renderMixer(body) {
         else inspector();
       }),
   );
+  body.querySelectorAll("[data-delete-role]").forEach(el => {
+    el.onclick = () => deleteVoiceTrack(el.dataset.deleteRole);
+  });
   $("mix-add").onclick = () => newRole();
   if ($("assign-voices")) $("assign-voices").onclick = handle(() => reviewTrackNames(p.id, true));
   $("cast").onclick = castDialog;

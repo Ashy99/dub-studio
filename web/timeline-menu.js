@@ -12,7 +12,8 @@ export function bindTimelineMenu(surface, choices) {
     const x = keyboard ? rect.left + 8 : event.clientX;
     const y = keyboard ? rect.bottom : event.clientY;
     close();
-    const actions = choices(cue?.dataset.cue);
+    const lane = event.target.closest(".character-lane");
+    const actions = choices(cue?.dataset.cue, lane?.querySelector(".rail")?.dataset.role);
     if (!actions) return;
     event.preventDefault();
     event.stopPropagation();
@@ -51,6 +52,11 @@ export function bindTimelineMenu(surface, choices) {
     const add = item("Add voice track…", actions.add);
     add.insertAdjacentHTML("afterbegin", icon("plus"));
     menu.append(add);
+    if (actions.deleteTrack) {
+      const remove = item("Delete voice track", actions.deleteTrack);
+      remove.insertAdjacentHTML("afterbegin", icon("trash"));
+      menu.append(remove);
+    }
     document.body.append(menu);
     menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + "px";
     menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + "px";

@@ -333,7 +333,7 @@ def install_project(
             return {
                 **base,
                 "status": "attention",
-                "message": "No timed words were detected. Open the Studio draft to add a line.",
+                "message": "Add a timed character line in Dub Studio before importing this map.",
             }
         if not cast["fits"]:
             return {

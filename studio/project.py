@@ -211,9 +211,11 @@ def number(value, lo, hi):
 def save(p):
     directory = project_dir(p["id"])
     duration = number(p["duration"], 0.01, 150.1)
+    if not isinstance(p["roles"], list) or len(p["roles"]) > 64:
+        raise ValueError("A project can have up to 64 character tracks.")
     role_ids = {r["id"] for r in p["roles"]}
-    if len(role_ids) != len(p["roles"]) or not 1 <= len(role_ids) <= 64:
-        raise ValueError("A project needs 1–64 distinct character tracks.")
+    if len(role_ids) != len(p["roles"]):
+        raise ValueError("Each character track needs a distinct ID.")
     for r in p["roles"]:
         if not r["name"].strip() or len(r["name"]) > 80:
             raise ValueError("Enter a character name (up to 80 characters).")

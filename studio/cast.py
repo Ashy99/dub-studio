@@ -8,6 +8,8 @@ from .audio import NO_WINDOW
 
 
 def suggest(p, cast):
+    if not p["cues"]:
+        raise ValueError("There are no lines to assign yet.")
     binary = shutil.which("codex.exe")
     if not binary:
         # npm's Windows wrapper is a batch script. Use its actual Node entry point
@@ -29,8 +31,6 @@ def suggest(p, cast):
         command = [node, str(npm)]
     else:
         command = [binary]
-    if not p["cues"]:
-        raise ValueError("There are no lines to assign yet.")
     public = {r["id"]: r["name"] for r in p["roles"]}
     payload = {
         "cast": cast[:2000],

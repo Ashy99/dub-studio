@@ -851,7 +851,7 @@ textarea {
   width: 76px;
 }
 .mix-row .text {
-  width: 47%;
+  flex: 1;
   min-width: 74px;
 }
 .mix-row .buttons {
