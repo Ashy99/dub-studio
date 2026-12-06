@@ -99,14 +99,17 @@ def dialog(kind):
 class ImportRequest:
     options: dict
     saved_draft: bool = False
+    editable: bool = True
     stop: threading.Event = field(default_factory=threading.Event)
     preview: speaker_preview.Preview | None = None
 
 
-def cancel_import(key):
+def cancel_import(key, *, edit=False):
     with lock:
         current = pending.get(key, {})
         request = import_requests.get(key)
+        if current.get("status") == "cancelled" and not request and not edit:
+            return {"status": "cancelled"}
         # Pending import reviews survive a restart, including the source settings.
         awaiting_review = current.get("nameTracks") or current.get("reviewLines")
         if request is None and (not current or awaiting_review):
@@ -115,17 +118,25 @@ def cancel_import(key):
             except FileNotFoundError:
                 project = {}
             review = saved_review(project)
-            if review and "options" in review:
+            if review:
                 current = pending.setdefault(key, review_job(project, review))
-                awaiting_review = True
                 request = import_requests[key] = ImportRequest(
-                    review["options"], saved_draft=True
+                    review.get("options", {}), saved_draft=True, editable="options" in review
                 )
-        if not request or not (current.get("canCancel") or current.get("canEdit")):
+        if current.get("status") == "attention" and (current.get("mapCast") or "captionRows" in current):
+            if edit:
+                raise ValueError("This item has no import settings to edit.")
+            current.pop("mapCast", None)
+            current.pop("captionRows", None)
+            current.update(status="cancelled", message="Cancelled.", canCancel=False, canEdit=False)
+            return {"status": "cancelled"}
+        if not request or not (current.get("canCancel") or current.get("status") in ("cancelled", "cancelling")):
             raise ValueError(
                 "This import has already finished. Check its result in the queue."
             )
-        if current.get("canCancel") or awaiting_review:
+        if edit and not request.editable:
+            raise ValueError("This item has no import settings to edit.")
+        if current.get("canCancel"):
             if request.saved_draft:
                 clear_import_review(key)
             request.stop.set()
@@ -138,11 +149,14 @@ def cancel_import(key):
                 status="cancelling" if stopping else "cancelled",
                 message="Stopping this import…" if stopping else "Import cancelled.",
                 canCancel=False,
-                canEdit=True,
+                canEdit=request.editable,
             )
-        options = copy.deepcopy(request.options)
-        options.pop("allowMediumDownload", None)
-        return {"options": options}
+        result = {"status": current["status"]}
+        if request.editable:
+            options = copy.deepcopy(request.options)
+            options.pop("allowMediumDownload", None)
+            result["options"] = options
+        return result
 
 
 def job(fn, title, *, key=None, before_queue=None, import_request=None):
@@ -162,7 +176,7 @@ def job(fn, title, *, key=None, before_queue=None, import_request=None):
             label = options.get("sourceTitle") or (
                 source if "://" in source else Path(source).name
             )
-            pending[key].update(canCancel=True, sourceLabel=str(label)[:250])
+            pending[key].update(canCancel=True, canEdit=import_request.editable, sourceLabel=str(label)[:250])
             if options.get("identify", True):
                 pending[key]["speakerCount"] = options.get("speakerCount")
         for old in list(pending)[:-50]:
@@ -210,13 +224,14 @@ def job(fn, title, *, key=None, before_queue=None, import_request=None):
                     result = {
                         "status": "cancelled",
                         "message": "Import cancelled.",
-                        "canEdit": True,
+                        "canEdit": import_request.editable,
                     }
                     if errors:
                         result["warnings"] = errors
                 elif import_requests.get(key) is import_request:
                     import_requests.pop(key, None)
                 current["canCancel"] = False
+                current["canEdit"] = False
             current.update(result, seconds=round(time.monotonic() - started, 1))
 
     executor.submit(worker)
@@ -409,13 +424,13 @@ def name_draft_voices(project, cast, report):
         safe_save(project)
 
 
-def stage_game_import(project, report, stage_dir, staging_error=None):
+def stage_game_import(project, report, stage_dir, staging_error=None, mapping=None):
     if stage_dir is None and not staging_error:
         staging_error = (
             "Open Dub Night Live and enter MAKE once, then retry installation."
         )
     return install_project(
-        project, report, stage_dir=stage_dir, staging_error=staging_error
+        project, report, mapping, stage_dir=stage_dir, staging_error=staging_error
     )
 
 
@@ -425,7 +440,7 @@ def install_project(
     base = {"project": project["id"], "title": project["title"]}
     warnings = []
     try:
-        from .game_cast import preflight, save_mapping
+        from .game_cast import preflight
         from .native import install
         from .tooling import ensure
 
@@ -441,14 +456,9 @@ def install_project(
                 **base,
                 "status": "attention",
                 "mapCast": True,
+                "canCancel": True,
                 "message": f"Choose up to {cast['limit']} game characters for {project['title']}.",
             }
-        if mapping is not None:
-            # Keep a confirmed cast available when encoding or copying needs a retry.
-            try:
-                save_mapping(project, mapping)
-            except OSError as exc:
-                warnings.append(f"Cast choices apply to this install only. {exc}")
         ensure(report)
         if staging_error:
             raise ValueError(staging_error)
@@ -491,6 +501,7 @@ def review_job(project, review):
         "title": project["title"],
         "status": "attention",
         "reviewLines" if lines else "nameTracks": True,
+        "canCancel": True,
         "canEdit": "options" in review,
         "install": review["install"],
         "warnings": review["warnings"],
@@ -556,6 +567,42 @@ def begin_publication(key, request):
     if request.stop.is_set():
         raise ImportCancelled()
     pending[key]["canCancel"] = False
+    pending[key]["canEdit"] = False
+
+
+def install_draft_job(project, data):
+    """Stage a saved draft just like an import, including cancellation during encoding."""
+    from .game_cast import preflight, save_mapping
+
+    source_job = data.get("job")
+    key = source_job or uid()
+    mapping = data.get("castMapping")
+    if mapping is not None and not preflight(project, mapping)["fits"]:
+        raise ValueError("Choose up to eight playable characters before installing.")
+    options = dict(install=True, sourceTitle=project["title"], identify=False, castMapping=mapping)
+    request = ImportRequest(options, editable=False)
+
+    def run(report):
+        with prepared_import(options, project["id"], report, request.stop, saved_project=project) as staged:
+            with lock:
+                begin_publication(key, request)
+                if load(project["id"]).get("revision", 0) != project.get("revision", 0):
+                    return dict(status="failed", project=project["id"], retryInstall=True,
+                                message="This draft changed during installation. Install the updated draft.")
+                warnings = []
+                if mapping is not None:
+                    try:
+                        save_mapping(project, mapping)
+                    except OSError as exc:
+                        warnings.append(f"Cast choices apply to this install only. {exc}")
+                return publish_game_result(staged[2], staged[3], warnings)
+
+    with lock:
+        if source_job:
+            current = pending.get(key, {})
+            if current.get("project") != project["id"] or not (current.get("mapCast") or current.get("retryInstall")):
+                raise ValueError("This installation has already been submitted or cancelled. Check Activity.")
+        return job(run, f"Installing {project['title']}", key=key, import_request=request)
 
 
 def prepare_job(data):
@@ -682,16 +729,12 @@ def review_action(route, data):
             pending[key] = review_job(project, review)
             return {"job": key, "reviewLines": True}
 
-        request = (
-            ImportRequest(review["options"], saved_draft=True)
-            if "options" in review
-            else None
-        )
+        request = ImportRequest(review.get("options", {}), saved_draft=True, editable="options" in review)
 
         def resume(report):
-            if request and review["install"]:
+            if review["install"]:
                 with prepared_import(
-                    request.options, key, report, request.stop, saved_project=project
+                    {**request.options, "install": True}, key, report, request.stop, saved_project=project
                 ) as staged:
                     with lock:
                         begin_publication(key, request)
@@ -705,13 +748,11 @@ def review_action(route, data):
                         )
                         clear_import_review(key)
                         return result
-            # Older drafts carry naming and installation data but no import settings.
             result = finish_import(
                 project, review["install"], review["warnings"], report
             )
             with lock:
-                if request:
-                    begin_publication(key, request)
+                begin_publication(key, request)
                 clear_import_review(key)
             return result
 
@@ -746,7 +787,7 @@ def generate_range_captions(data):
                    allowMediumDownload=data.get("allowMediumDownload") is True,
                    sourceTitle=project["title"], speakerHints=hints, speakerCount=project.get("speakerCount"))
     key = uid()
-    request = ImportRequest(options)
+    request = ImportRequest(options, editable=False)
 
     def run(report):
         with prepared_import(options, key, report, request.stop, caption_range=True) as (folder, _, _, _):
@@ -757,7 +798,7 @@ def generate_range_captions(data):
             matches = [role_id for role_id, name in roles.items() if name == row.get("speakerName")]
             if len(matches) == 1:
                 row["speakerRole"] = matches[0]
-        return dict(status="attention", captionRows=rows, message=f"{len(rows)} captions ready to review.")
+        return dict(status="attention", canCancel=True, captionRows=rows, message=f"{len(rows)} captions ready to review.")
 
     with lock:
         result = job(run, "Transcribing marked range", key=key, import_request=request)
@@ -777,7 +818,7 @@ def handle_api(route, data, query):
                 return dict(project=item["captionProject"], start=item["rangeStart"], end=item["rangeEnd"],
                             rows=item["captionRows"])
             item.pop("captionRows")
-            item.update(status="ready", message="Caption preview closed.")
+            item.update(status="ready", canCancel=False, message="Caption preview closed.")
             return {"ok": True}
     if route == "transcription-model":
         return {"cached": cached_transcription_model("medium") is not None}
@@ -828,14 +869,14 @@ def handle_api(route, data, query):
             return job(lambda report: trim_project(project, start, end, report),
                        "Trimming " + project["title"])
     if route == "cancel-import":
-        return cancel_import(data["job"])
+        return cancel_import(data["job"], edit=data.get("edit") is True)
     if route in ("track-names", "confirm-track-names", "uncertain-lines", "confirm-uncertain-lines"):
         return review_action(route, data)
     if route in ("game-cast", "install"):
         with lock:
             project = load(data["id"])
             review = saved_review(project)
-            if route == "install" and review and review.get("options", {}).get("reviewUncertainLines"):
+            if route == "install" and review:
                 return {"job": project["id"]}
         if route == "game-cast":
             from .game_cast import preflight
@@ -851,10 +892,7 @@ def handle_api(route, data, query):
             }
         if "revision" in data and data["revision"] != project.get("revision", 0):
             raise ValueError("The project changed. Reopen the cast before installing.")
-        return job(
-            lambda report: install_project(project, report, data.get("castMapping")),
-            f"Installing {project['title']}",
-        )
+        return install_draft_job(project, data)
     if route == "save":
         return safe_save(data["project"], data.get("writeId"))
     if route == "recover-line-edits":

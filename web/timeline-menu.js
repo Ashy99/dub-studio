@@ -7,6 +7,7 @@ export function bindTimelineMenu(surface, choices) {
     menu = null;
   }
   function open(event, keyboard = false) {
+    if (event.target.closest("input, textarea, [contenteditable=true]")) return;
     const cue = event.target.closest("[data-cue]");
     const rect = event.target.getBoundingClientRect();
     const x = keyboard ? rect.left + 8 : event.clientX;
@@ -90,4 +91,5 @@ export function bindTimelineMenu(surface, choices) {
   window.addEventListener("blur", close);
   window.addEventListener("resize", close);
   surface.addEventListener("scroll", close, true);
+  return open;
 }

@@ -11,7 +11,7 @@ export function replaceableLines(existing, proposals, start, end) {
     proposals.some(row => row.role === c.role && shared(row.heardStart, row.heardEnd, c.start, c.end) > 0));
 }
 
-export function showCaptionPreview(draft, project, {modal, closeModal, change, setSelection, uid, handle, flush, done}) {
+export function showCaptionPreview(draft, project, {modal, closeModal, change, setSelection, uid, handle, flush, check, done}) {
   const roles = project.roles.length ? project.roles : [{id:uid(), name:"Voice 1", gain:1, mute:false, solo:false}];
   const proposals = draft.rows.map(row => {
     const roleMatch = roles.find(r => r.id === row.speakerRole);
@@ -59,6 +59,7 @@ export function showCaptionPreview(draft, project, {modal, closeModal, change, s
     form.inert = true;
     try {
       await flush();
+      await check();
       if (!form.isConnected || !form.closest("dialog")?.open) return;
       const {lines, remove} = plan(), removals = new Set(remove.map(c => c.id));
       change(p => {

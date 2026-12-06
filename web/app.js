@@ -554,6 +554,7 @@ const timeline = new Timeline($("sequence"), {
   get range() { return editRange; },
   setRange: setEditRange,
   razor: (id, time) => splitAt(p.cues.filter(c => c.id === id), time),
+  openContextMenu: event => openTimelineMenu(event),
   audio,
   change,
   pause,
@@ -566,7 +567,7 @@ const timeline = new Timeline($("sequence"), {
   seek,
   newRole,
 });
-bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
+const openTimelineMenu = bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
   if (!p || recordingBusy || dialog.open) return null;
   const harmonyTracks = new Set(selectedTrackIds);
   if (cueId && !selectedIds.has(cueId)) {
@@ -1074,6 +1075,7 @@ async function reviewRangeCaptions(job) {
   if (p?.id !== draft.project || recordingBusy) return;
   pause();
   showCaptionPreview(draft, p, {modal, closeModal, change, setSelection, uid, handle, flush,
+    check:() => api("range-caption-preview", {job}),
     done:async () => { await api("dismiss-range-captions", {job}); await poll(); }});
 }
 $("undo").onclick = () => restore(undo, redo);
@@ -1672,43 +1674,37 @@ const statusNames = {
 };
 const importRequests = new Set();
 function jobActions(job) {
-  if (job.captionProject) {
-    if (job.status === "attention")
-      return '<button data-range-preview="' + esc(job.id) + '">Review captions</button>';
-    if (job.canCancel)
-      return '<button data-import-action="cancel" data-job="' + esc(job.id) + '">Cancel</button>';
-    return "";
-  }
-  let reviewButton = "";
-  if (job.status === "attention" && (job.nameTracks || job.reviewLines)) {
-    const action = job.nameTracks ? "data-name-tracks" : "data-review-lines";
-    reviewButton = '<button ' + action + '="' + esc(job.id) + '"' +
-      (importRequests.has(job.id) ? " disabled" : "") + '>' +
-      (job.nameTracks ? "Name tracks" : "Review lines") + '</button>';
-  }
-  if (job.canCancel || job.canEdit) {
-    const attrs = ' data-job="' + esc(job.id) + '"' + (importRequests.has(job.id) ? " disabled" : "");
-    return '<div class="job-actions">' + reviewButton +
-      '<button data-import-action="edit"' + (reviewButton ? ' class="subtle"' : "") + attrs + '>' +
-      (job.canCancel ? "Cancel and edit" : "Edit settings") + '</button>' +
-      (job.canCancel ? '<button class="subtle" data-import-action="cancel"' + attrs + '>Cancel</button>' : "") + '</div>';
-  }
-  if (reviewButton) return reviewButton;
-  if (job.mapCast || job.retryInstall)
-    return '<div class="job-actions"><button data-install="' + esc(job.project) + '">' + (job.mapCast ? "Choose cast" : "Retry install") + '</button><button class="subtle" data-open="' + esc(job.project) + '">Open draft</button></div>';
+  const id = esc(job.id), project = esc(job.project || "");
+  const disabled = importRequests.has(job.id) ? " disabled" : "";
+  const action = (attribute, label, subtle = false) =>
+    '<button' + (subtle ? ' class="subtle"' : "") + " " + attribute + disabled + ">" + label + "</button>";
+  const buttons = [];
+  if (job.status === "attention" && job.captionProject)
+    buttons.push(action('data-range-preview="' + id + '"', "Review captions"));
+  else if (job.status === "attention" && (job.nameTracks || job.reviewLines))
+    buttons.push(action((job.nameTracks ? "data-name-tracks" : "data-review-lines") + '="' + id + '"',
+      job.nameTracks ? "Name tracks" : "Review lines"));
+  else if (job.mapCast || job.retryInstall)
+    buttons.push(action('data-install="' + project + '" data-install-job="' + id + '"', job.mapCast ? "Choose cast" : "Retry install"));
+  if (job.canCancel) buttons.push(action('data-import-action="cancel" data-job="' + id + '"', "Cancel", !!buttons.length));
+  if (job.canEdit) buttons.push(action('data-import-action="edit" data-job="' + id + '"',
+    job.canCancel && ["queued", "working"].includes(job.status) ? "Cancel and edit" : "Edit settings", !!buttons.length));
+  if (job.project && (job.mapCast || job.retryInstall || job.status === "cancelled"))
+    buttons.push(action('data-open="' + project + '"', "Open draft", true));
+  if (buttons.length) return '<div class="job-actions">' + buttons.join("") + '</div>';
   if (job.project && (job.status === "ready" || job.status === "attention"))
-    return '<button data-open="' + esc(job.project) + '">Open in Studio</button>';
+    return action('data-open="' + project + '"', "Open in Studio");
   if (job.exported) return '<button data-reveal="' + esc(job.exported) + '" title="' + esc(job.path || "Open export folder") + '">Show folder</button>';
   return "";
 }
 function jobsHTML() {
   return library.jobs.slice().reverse().map(job => {
     const state = job.installed ? "Map installed" : statusNames[job.status] || job.status;
-    const label = job.sourceLabel || (job.exported && library.projects.find(pr => pr.id === job.exported)?.title) || state;
+    const label = job.sourceLabel || (job.exported && library.projects.find(pr => pr.id === job.exported)?.title) || job.title || state;
     const speakers = job.speakerCount === null ? "Speakers: Auto"
       : Number.isInteger(job.speakerCount) ? job.speakerCount + (job.speakerCount === 1 ? " speaker" : " speakers") : "";
     const detail = job.exported ? "Export complete" : job.status === "cancelled" ? "" : job.message;
-    const message = [job.sourceLabel ? state : "", speakers, detail]
+    const message = [label !== state ? state : "", speakers, detail]
       .filter(Boolean).join(" · ");
     return '<div class="job-row"><div><strong title="' + esc(label) + '">' + esc(label) + '</strong>' +
       '<small>' + esc(message || "") + '</small>' +
@@ -1723,10 +1719,19 @@ async function cancelImport(button) {
   const rowButtons = button.closest(".job-row").querySelectorAll("button");
   rowButtons.forEach(b => { b.disabled = true; });
   if (followReviewJob === job) followReviewJob = null;
+  if (followCaptionJob === job) followCaptionJob = null;
   try {
-    const { options } = await api("cancel-import", { job });
+    const { options, status: jobStatus } = await api("cancel-import", { job, edit: importAction === "edit" });
     if (importAction === "edit" && list.isConnected && dialog.open) addDialog(options);
-    else if (importAction === "cancel") status("Import cancelled.");
+    else if (importAction === "cancel") {
+      const message = jobStatus === "cancelling" ? "Stopping this job…" : "Cancelled.";
+      status(message);
+      if (list.isConnected && dialog.open) {
+        const feedback = $("activity-result");
+        feedback.hidden = false;
+        feedback.textContent = message;
+      }
+    }
   } finally {
     importRequests.delete(job);
     rowButtons.forEach(b => { b.disabled = false; });
@@ -1746,7 +1751,7 @@ function bindOpen() {
     .forEach(el => { el.onclick = handle(() => reviewUncertainLines(el.dataset.reviewLines)); });
   content
     .querySelectorAll("[data-install]")
-    .forEach((el) => (el.onclick = handle(() => installDraft(el.dataset.install))));
+    .forEach((el) => (el.onclick = handle(() => installDraft(el.dataset.install, false, el.dataset.installJob))));
   content
     .querySelectorAll("[data-open]")
     .forEach((el) => (el.onclick = handle(() => openProject(el.dataset.open))));
@@ -1816,7 +1821,7 @@ async function poll() {
     ready = library.jobs.filter(
       (j) => ["ready", "failed", "attention"].includes(j.status),
     );
-  const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines || j.captionProject));
+  const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines || j.captionProject || j.mapCast));
   const active = live.length + reviews.length;
   $("jobs-name").textContent = active ? "Activity · " + active : "Activity";
   $("jobs").title = [live.length && (live.length + " in progress"), reviews.length && (reviews.length + " to review")]
@@ -2248,14 +2253,14 @@ async function openLibrary() {
   libraryDialog();
 }
 $("library").onclick = handle(openLibrary);
-async function submitInstall(id, revision, castMapping) {
+async function submitInstall(id, revision, castMapping, job) {
   if (p?.id === id) await flush();
-  await api("install", { id, revision, castMapping });
+  await api("install", { id, revision, castMapping, job });
   await poll();
   jobsDialog();
 }
 
-async function installDraft(id, chooseCast = false) {
+async function installDraft(id, chooseCast = false, job) {
   if (p?.id === id) await flush();
   const fit = await api("game-cast", { id });
   if (!fit.sources.length) {
@@ -2264,7 +2269,7 @@ async function installDraft(id, chooseCast = false) {
     $("edit-empty-map").onclick = handle(() => openProject(id));
     return;
   }
-  if (fit.fits && !chooseCast) return submitInstall(id, fit.revision);
+  if (fit.fits && !chooseCast) return submitInstall(id, fit.revision, undefined, job);
   const choices = new Map(fit.sources.map(source => [
     source.id, [...(fit.mapping[source.id] ?? [source.id])],
   ]));
@@ -2343,7 +2348,7 @@ async function installDraft(id, chooseCast = false) {
     $("map-install").disabled = true;
     const mapping = Object.fromEntries([...choices].map(([id, slots]) =>
       [id, [...new Set(slots.filter(Boolean))]]));
-    try { await submitInstall(id, fit.revision, mapping); }
+    try { await submitInstall(id, fit.revision, mapping, job); }
     finally { if (dialogType === "game-cast") count(); }
   });
 }

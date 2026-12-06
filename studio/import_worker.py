@@ -226,6 +226,7 @@ def worker_main(stage):
                 report,
                 Path(args["gameStage"]) if args["gameStage"] else None,
                 staging_error=args["stagingError"],
+                mapping=options.get("castMapping") if args["savedProject"] is not None else None,
             )
         result = {"warnings": warnings, "game": game}
     except Exception as exc:

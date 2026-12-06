@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from studio import server
+from studio.project import cue, load, project_dir, role, save, uid
 
 
 class CancelImportTests(unittest.TestCase):
@@ -58,3 +59,68 @@ class CancelImportTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.root.iterdir()], [replacement])
         with self.assertRaisesRegex(ValueError, "already finished"):
             server.cancel_import(replacement)
+
+    def saved_project(self):
+        actor = role("Mara")
+        project = dict(id=uid(), title="Scene", roles=[actor],
+                       cues=[cue(1, 2, "Ready?", actor["id"], True)],
+                       duration=3, guide=1, backing=0, revision=3)
+        project_dir(project["id"]).mkdir()
+        save(project)
+        return project
+
+    def test_plain_cancel_persisted_review_without_import_settings(self):
+        project = self.saved_project()
+        key = project["id"]
+        save({**project, "trackNameReview": dict(install=True, warnings=[])})
+        item, = server.inventory()["jobs"]
+        self.assertTrue(item["canCancel"])
+        self.assertFalse(item["canEdit"])
+        with self.assertRaisesRegex(ValueError, "no import settings"):
+            server.cancel_import(key, edit=True)
+        self.assertEqual(server.cancel_import(key), {"status":"cancelled"})
+        self.assertEqual(load(key), project)
+        with self.assertRaisesRegex(ValueError, "no pending review"):
+            server.handle_api("confirm-track-names", dict(job=key, names={}, revision=3), {})
+
+    def test_cancel_cast_and_caption_previews_rejects_stale_actions(self):
+        project = self.saved_project()
+        key = uid()
+        server.pending[key] = dict(id=key, project=project["id"], status="attention",
+                                   canCancel=True, mapCast=True)
+        server.cancel_import(key)
+        with self.assertRaisesRegex(ValueError, "submitted or cancelled"):
+            server.handle_api("install", dict(job=key, id=project["id"], revision=3), {})
+        self.assertEqual(load(project["id"]), project)
+        key = uid()
+        server.pending[key] = dict(id=key, captionProject=project["id"], status="attention",
+                                   canCancel=True, captionRows=[{"text":"discard me"}])
+        server.cancel_import(key)
+        with self.assertRaisesRegex(ValueError, "no longer available"):
+            server.handle_api("range-caption-preview", {"job":key}, {})
+        self.assertEqual(server.cancel_import(key)["status"], "cancelled")
+        self.assertEqual(load(project["id"]), project)
+
+    def test_cancel_active_install_preserves_saved_draft_and_previous_game_map(self):
+        project = self.saved_project()
+        published = self.root / "existing-map.json"
+        published.write_text("Previously installed")
+        @contextmanager
+        def encoding(options, project_id, report, stop, *, saved_project):
+            self.assertEqual(project_id, project["id"])
+            self.assertEqual(saved_project["revision"], 3)
+            self.ready_to_publish.set()
+            self.assertTrue(self.proceed.wait(5))
+            yield None, [], {"_stagedGame": {"fake":"map"}}, self.root
+        with patch.object(server, "prepared_import", encoding), patch("studio.native.publish_staged_install") as publish:
+            key = server.handle_api("install", dict(id=project["id"], revision=3), {})["job"]
+            self.assertTrue(self.ready_to_publish.wait(5))
+            self.assertTrue(server.pending[key]["canCancel"])
+            self.assertFalse(server.pending[key]["canEdit"])
+            self.assertEqual(server.cancel_import(key)["status"], "cancelling")
+            self.proceed.set()
+            self.pool.submit(lambda: None).result(timeout=5)
+            publish.assert_not_called()
+        self.assertEqual(server.pending[key]["status"], "cancelled")
+        self.assertEqual(load(project["id"]), project)
+        self.assertEqual(published.read_text(), "Previously installed")

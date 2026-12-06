@@ -31,6 +31,30 @@ export const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 export const round = (n) => Math.round(n * 1000) / 1000;
 const trackTitle = name => name + " · Click the name to rename or the swatch to select";
 const overlapLabel = (step, name) => "Show " + (step < 0 ? "earlier" : "later") + " overlap rows for " + name;
+
+function startPan(scroller, target) {
+  const stack = target.closest(".character-lane")?.querySelector(".rail[data-role]");
+  const ruler = scroller.querySelector(".ruler"), page = document.scrollingElement;
+  const left = scroller.scrollLeft, top = scroller.scrollTop;
+  const stackTop = stack?.scrollTop || 0, pageTop = page.scrollTop;
+  return (dx, dy) => {
+    scroller.scrollTo(left - dx, top - dy);
+    let remaining = top - dy - scroller.scrollTop;
+    if (stack && stack.scrollHeight > stack.clientHeight) {
+      const bounds = stack.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
+      // A grabbed lane can move behind the sticky ruler while dragging.
+      const visible = bounds.bottom > Math.max(0, ruler.getBoundingClientRect().bottom, viewport.top) &&
+        bounds.top < Math.min(innerHeight, viewport.top + scroller.clientHeight);
+      if (visible) {
+        stack.scrollTop = stackTop + remaining;
+        remaining -= stack.scrollTop - stackTop;
+      }
+    }
+    // At Fit, all tracks can fit their container while the editor still extends below the window.
+    page.scrollTop = pageTop + remaining;
+  };
+}
+
 export function wave(data, color) {
   if (!data?.length) return "";
   const values =
@@ -469,7 +493,17 @@ export class Timeline {
     }, {...listen, capture:true});
   }
   bind() {
-    let suppressClick = false;
+    const scroller = this.root.parentElement;
+    let suppressClick = false, handleRightPress = false;
+    // Edge can send contextmenu before or after pointerup. Mouse menus open
+    // on release so a right drag can travel over buttons without opening one.
+    scroller.addEventListener("contextmenu", e => {
+      if (handleRightPress && e.button === 2 && (e.clientX || e.clientY)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, true);
+    scroller.addEventListener("keydown", () => { handleRightPress = false; });
     this.root.addEventListener("pointermove", e => {
       if (this.host.tool !== "razor") return;
       const rail = e.target.closest(".rail");
@@ -505,15 +539,22 @@ export class Timeline {
       else if (e.detail === 0 && e.target.closest("[data-cue]"))
         this.host.gestureSelection(e.target.closest("[data-cue]").dataset.cue, e);
     };
-    this.root.addEventListener("pointerdown", (e) => {
+    scroller.addEventListener("pointerdown", (e) => {
       const rail = e.target.closest(".rail"),
         p = this.host.project;
+      handleRightPress = false;
       if (!p || !e.isPrimary || this.host.recording || this.cancelGesture) return;
       suppressClick = false;
       if (e.target.closest(".track-head input")) return;
-      const pan = e.pointerType !== "touch" && (e.button === 1 || (e.button === 0 && e.shiftKey));
-      if (pan && (rail || e.target.closest(".track-head"))) {
+      if (e.target === scroller) {
+        const bounds = scroller.getBoundingClientRect();
+        if (e.clientX >= bounds.left + scroller.clientLeft + scroller.clientWidth ||
+            e.clientY >= bounds.top + scroller.clientTop + scroller.clientHeight) return;
+      }
+      const pan = e.pointerType !== "touch" && (e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey));
+      if (pan) {
         e.preventDefault();
+        handleRightPress = e.button === 2;
         suppressClick = true;
         this.surfaceGesture(e, rail, p, true);
         return;
@@ -539,7 +580,7 @@ export class Timeline {
 
   surfaceGesture(down, rail, project, pan) {
     const root = this.root, scroller = root.parentElement, pointer = down.pointerId;
-    const left = scroller.scrollLeft, top = scroller.scrollTop;
+    const panBy = pan && startPan(scroller, down.target);
     const origin = root.getBoundingClientRect();
     const start = {x: down.clientX - origin.left, y: down.clientY - origin.top};
     const events = new AbortController(), listen = {signal: events.signal};
@@ -550,9 +591,9 @@ export class Timeline {
       const dx = point.clientX - down.clientX, dy = point.clientY - down.clientY;
       if (!dragging && Math.hypot(dx, dy) < 4) return;
       dragging = true;
-      if (pan) {
+      if (panBy) {
         scroller.classList.add("panning");
-        scroller.scrollTo(left - dx, top - dy);
+        panBy(dx, dy);
       } else if (down.pointerType !== "touch") {
         if (!box) box = new CueMarquee(root, start, down.ctrlKey || down.metaKey);
         box.update(point);
@@ -577,7 +618,8 @@ export class Timeline {
       const time = !pan && !dragging ? this.railPercent(down, rail) * project.duration : null;
       finish();
       if (this.host.project !== project || this.host.recording) return;
-      if (ids) this.host.boxSelect(ids, down);
+      if (pan && !dragging && down.button === 2) this.host.openContextMenu(down);
+      else if (ids) this.host.boxSelect(ids, down);
       else if (time != null) {
         if (!down.ctrlKey && !down.metaKey) this.host.boxSelect([], {});
         this.host.seek(time);
