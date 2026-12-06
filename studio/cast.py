@@ -1,3 +1,4 @@
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,41 @@ import shutil
 import subprocess
 import tempfile
 from .audio import NO_WINDOW
+from .project import apply_track_names, cast_name_key
+
+
+def name_detected_tracks(project, eligible, suggestions):
+    """A fixed cast can acquire names without changing anyone's lane."""
+    votes = defaultdict(Counter)
+    spellings = {}
+    proposed = {}
+    for item in suggestions:
+        line = eligible.get(item["cue"])
+        name = " ".join(item["name"].split())
+        if not line or not name or line["id"] in proposed:
+            continue
+        key = cast_name_key(name)
+        proposed[line["id"]] = key
+        spellings.setdefault(key, name)
+        votes[line["role"]][key] += 1
+
+    occupied = {cast_name_key(track["name"]) for track in project["roles"]}
+    candidates = {}
+    for track, counts in votes.items():
+        name, support = counts.most_common(1)[0]
+        if support * 2 > counts.total() and name not in occupied:
+            candidates[track] = name
+    uses = Counter(candidates.values())
+    chosen = {track: name for track, name in candidates.items() if uses[name] == 1}
+    changed = apply_track_names(project, {track: spellings[name] for track, name in chosen.items()})
+    current = {track["id"]: cast_name_key(track["name"]) for track in project["roles"]}
+    for line_id, name in proposed.items():
+        line = eligible[line_id]
+        if name != current[line["role"]]:
+            line["review"] = True
+            line.setdefault("reviewReason", "The suggested character name conflicts with this voice track.")
+            changed = True
+    return changed
 
 
 def suggest(p, cast):

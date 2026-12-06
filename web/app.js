@@ -968,7 +968,7 @@ bindPlaybackShortcut(handle((target) => {
     }
   }
   return toggleMainPlayback();
-}), () => Boolean(p || recordingBusy || (dialog.open &&
+}), () => !$("model-download").open && Boolean(p || recordingBusy || (dialog.open &&
   ($("speaker-marker-review") || dialogType === "line-review" || dialogType === "track-names"))));
 $("rewind").onclick = () => seek(0);
 $("new-line").onclick = addLine;
@@ -1328,6 +1328,14 @@ function importOption(id, label, help, checked = false) {
     '" aria-describedby="' + hint + '"' + (checked ? ' checked' : '') + '>' + esc(label) + '</label>' +
     helpButton(label, help, hint) + '</div><p class="hint option-explanation" id="' + hint + '" hidden>' + esc(help) + '</p></div>';
 }
+function confirmMediumDownload() {
+  const prompt = $("model-download");
+  prompt.returnValue = "cancel"; // Escape must also cancel after a previous approval.
+  return new Promise(resolve => {
+    prompt.addEventListener("close", () => resolve(prompt.returnValue), { once: true });
+    prompt.showModal();
+  });
+}
 function addDialog(previous = null) {
   let markedRange = previous;
   const modeHelp = "Both modes transcribe YouTube audio on this PC. Fast considers fewer possible wordings to save time. More accurate uses Whisper Medium (about 1.5 GB on first download) and checks word timing at speaker changes when speaker detection is on.";
@@ -1347,12 +1355,12 @@ function addDialog(previous = null) {
       importOption("separate", "Separate guide vocals from backing", "Keep the music and effects playing when the original voices are muted for dubbing. Separation takes extra processing time.", true) +
       importOption("identify", "Detect speakers and overlapping voices", "Use the audio on this PC to group lines by voice and find places where people speak together. Names in subtitle files supplied with local videos carry over.", true) +
       '<div id="speaker-settings"><label class="field speaker-count">Number of speakers<input id="speaker-count" type="number" min="1" max="8" step="1" placeholder="Auto" aria-describedby="speaker-count-hint"></label>' +
-      '<p id="speaker-count-hint" class="hint">Enter 1–8 if you know how many people speak.</p></div>' +
+      '<p id="speaker-count-hint" class="hint">Enter 1–8 to limit how many voice tracks Studio creates, or leave blank for Auto.</p></div>' +
       importOption("mark-speakers", "Mark speakers on video", "Pause the cropped clip and draw a box around a character while they speak. Name the character and set an example time range to help Studio assign their lines.") +
       importOption("review-track-names", "Name unidentified tracks", "Before finishing, listen to an example from each unidentified voice. Pick its character from the cast or add a character once and reuse it.") +
       importOption("review-uncertain-lines", "Review uncertain lines", "Pause before finishing if a speaker or line needs checking. Listen, correct the words or character, or continue with the line flagged.") +
       '</div><details id="import-advanced"><summary>Advanced tools</summary><div class="advanced-options">' +
-      importOption("name-voices", "Suggest character names with Codex", "For playable maps, send the timed transcript and your cast hints to your signed-in Codex plan. Codex suggests who says each line. The audio stays on this PC.") +
+      importOption("name-voices", "Suggest character names with Codex", "For playable maps, Codex uses the transcript and your cast hints to suggest names. If you enter a speaker count, it names the detected tracks. The audio stays on this PC.") +
       '<div id="cast-context" hidden><label class="field">Cast or scene description<input id="cast-hint" maxlength="2000" placeholder="Optional, e.g. Mara calls Kit on the radio"></label>' +
       '<p class="hint">Uses your signed-in Codex plan and shares the timed transcript and your cast hints.</p></div></div></details>' +
       '<p class="hint" id="source-check" role="status" hidden></p><div class="dialog-actions"><button type="submit" class="primary" id="prepare">' +
@@ -1450,7 +1458,7 @@ function addDialog(previous = null) {
     };
     const submit = async (options) => {
       const result = await api("prepare", options);
-      if ((options.reviewTrackNames || options.reviewUncertainLines) && form.isConnected && dialog.open) {
+      if ((options.allowMediumDownload || options.reviewTrackNames || options.reviewUncertainLines) && form.isConnected && dialog.open) {
         jobsDialog();
         followReviewJob = result.job;
       } else if (form.isConnected && dialog.open) closeModal();
@@ -1470,9 +1478,31 @@ function addDialog(previous = null) {
     confirm.disabled = studioOnly.disabled = true;
     const sameRange = previous && previous.source === payload.source &&
       (previous.start ?? null) === start && (previous.length ?? 150) === length;
-    feedback.textContent = sameRange ? "Restarting import…" : "Reading video duration…";
     feedback.hidden = false;
+    let returnToMode = false;
     try {
+      if (mode.value === "accurate") {
+        feedback.textContent = "Checking for Whisper Medium on this PC…";
+        const model = await api("transcription-model");
+        if (!form.isConnected || !dialog.open) return;
+        if (!model.cached) {
+          feedback.hidden = true;
+          const choice = await confirmMediumDownload();
+          if (!form.isConnected || !dialog.open) return;
+          if (choice === "download") payload.allowMediumDownload = true;
+          else if (choice === "fast") {
+            mode.value = "fast";
+            mode.onchange();
+            payload.transcriptionMode = mode.value;
+            payload.reviewUncertainLines = reviewLines.checked;
+          } else {
+            returnToMode = true;
+            return;
+          }
+        }
+      }
+      feedback.textContent = sameRange ? "Restarting import…" : "Reading video duration…";
+      feedback.hidden = false;
       if (sameRange) {
         if (previous.sourceTitle) payload.sourceTitle = previous.sourceTitle;
         await nextStep(payload);
@@ -1490,6 +1520,7 @@ function addDialog(previous = null) {
     } finally {
       form.inert = false;
       confirm.disabled = studioOnly.disabled = false;
+      if (returnToMode) mode.focus();
     }
   });
   if (previous && $("identify").checked) {
@@ -1529,21 +1560,23 @@ function jobActions(job) {
     return '<div class="job-actions"><button data-install="' + esc(job.project) + '">' + (job.mapCast ? "Choose cast" : "Retry install") + '</button><button class="subtle" data-open="' + esc(job.project) + '">Open draft</button></div>';
   if (job.project && (job.status === "ready" || job.status === "attention"))
     return '<button data-open="' + esc(job.project) + '">Open in Studio</button>';
-  if (job.exported) return '<button data-reveal="' + esc(job.exported) + '">Show folder</button>';
+  if (job.exported) return '<button data-reveal="' + esc(job.exported) + '" title="' + esc(job.path || "Open export folder") + '">Show folder</button>';
   return "";
 }
 function jobsHTML() {
   return library.jobs.slice().reverse().map(job => {
     const state = job.installed ? "Map installed" : statusNames[job.status] || job.status;
+    const label = job.sourceLabel || (job.exported && library.projects.find(pr => pr.id === job.exported)?.title) || state;
     const speakers = job.speakerCount === null ? "Speakers: Auto"
       : Number.isInteger(job.speakerCount) ? job.speakerCount + (job.speakerCount === 1 ? " speaker" : " speakers") : "";
-    const message = [job.sourceLabel ? state : "", speakers, job.status === "cancelled" ? "" : job.message]
+    const detail = job.exported ? "Export complete" : job.status === "cancelled" ? "" : job.message;
+    const message = [job.sourceLabel ? state : "", speakers, detail]
       .filter(Boolean).join(" · ");
-    return '<div class="job-row"><div><strong title="' + esc(job.sourceLabel || state) + '">' + esc(job.sourceLabel || state) + '</strong>' +
+    return '<div class="job-row"><div><strong title="' + esc(label) + '">' + esc(label) + '</strong>' +
       '<small>' + esc(message || "") + '</small>' +
       (job.warnings || []).map(msg => '<small>' + esc(msg) + '</small>').join("") + '</div>' +
       jobActions(job) + '</div>';
-  }).join("") || '<p class="hint">No clips are being prepared.</p>';
+  }).join("") || '<p class="hint">Your queue is empty.</p>';
 }
 async function cancelImport(button) {
   const { job, importAction } = button.dataset, list = button.closest(".list");
@@ -1585,31 +1618,66 @@ function bindOpen() {
     );
 }
 let lastJobsHTML = "";
+let clearingCompleted = false;
+function updateClearCompleted() {
+  $("clear-completed").disabled = clearingCompleted || !library.jobs.some(job => job.status === "ready");
+}
+async function clearCompleted() {
+  if (clearingCompleted) return;
+  const button = $("clear-completed");
+  const wasFocused = document.activeElement === button;
+  clearingCompleted = true;
+  updateClearCompleted();
+  try {
+    const { cleared } = await api("clear-completed", {});
+    await poll();
+    if (button.isConnected && dialog.open) {
+      const result = $("activity-result");
+      result.hidden = false;
+      result.textContent = cleared === 1 ? "Cleared 1 completed item." : "Cleared " + cleared + " completed items.";
+    }
+  } finally {
+    clearingCompleted = false;
+    if (dialog.open && dialogType === "jobs") {
+      updateClearCompleted();
+      if (wasFocused && button.isConnected && !content.contains(document.activeElement))
+        (button.disabled ? $("activity-library") : button).focus();
+    }
+  }
+}
 function jobsDialog() {
   lastJobsHTML = jobsHTML();
   modal(
     "jobs",
-    "Preparation and exports",
-    '<div class="list">' + lastJobsHTML + "</div>",
+    "Activity",
+    '<div class="activity-tools"><button type="button" id="activity-library">' + icon("library") +
+      'Open library</button><button type="button" class="subtle" id="clear-completed" title="Clear successful imports and exports from Activity. Your dubs stay in the library.">Clear completed</button></div>' +
+      '<p class="hint" id="activity-result" role="status" hidden></p><div class="list">' + lastJobsHTML + "</div>",
   );
+  $("activity-library").onclick = handle(openLibrary);
+  $("clear-completed").onclick = handle(clearCompleted);
+  updateClearCompleted();
   bindOpen();
 }
 $("jobs").onclick = jobsDialog;
+let nextPoll = 0, appliedPoll = 0;
 async function poll() {
-  library = await api("library");
+  const request = ++nextPoll;
+  const inventory = await api("library");
+  if (request < appliedPoll) return library;
+  appliedPoll = request;
+  library = inventory;
   const live = library.jobs.filter(
       (j) => ["working", "queued", "cancelling"].includes(j.status),
     ),
     ready = library.jobs.filter(
       (j) => ["ready", "failed", "attention"].includes(j.status),
     );
-  $("jobs").hidden = !library.jobs.length;
   const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines));
-  $("jobs-name").textContent = reviews.length
-    ? (reviews.every(j => j.nameTracks) ? "Name tracks · " : "Review · ") + reviews.length
-    : live.length
-    ? "Working · " + live.length
-    : "Activity";
+  const active = live.length + reviews.length;
+  $("jobs-name").textContent = active ? "Activity · " + active : "Activity";
+  $("jobs").title = [live.length && (live.length + " in progress"), reviews.length && (reviews.length + " to review")]
+    .filter(Boolean).join(" · ") || "Activity";
   if (!firstPoll)
     for (const job of ready)
       if (!jobIds.has(job.id))
@@ -1617,6 +1685,7 @@ async function poll() {
   jobIds = new Set(ready.map((j) => j.id));
   firstPoll = false;
   if (dialog.open && dialogType === "jobs") {
+    updateClearCompleted();
     const html = jobsHTML();
     if (html !== lastJobsHTML) {
       const list = content.querySelector(".list");
@@ -1638,6 +1707,7 @@ async function poll() {
       else if (review?.reviewLines) await reviewUncertainLines(review.id);
     }
   }
+  if (dialog.open && dialogType === "library") refreshLibraryProjects();
   return library;
 }
 function previewPlaying(button, playing) {
@@ -1902,27 +1972,31 @@ async function reviewUncertainLines(job, fromEditor = false) {
     },
   });
 }
+let lastLibraryHTML = "";
+function refreshLibraryProjects() {
+  const html = library.projects.map(pr =>
+    '<div class="saved-dub"><button class="library-row" data-open="' + esc(pr.id) + '"><span><strong>' +
+    esc(pr.title) + '</strong><small>' + timeLabel(pr.duration) + ' · ' +
+    pr.characters + (pr.characters === 1 ? ' character' : ' characters') + ' · ' +
+    pr.lines + (pr.lines === 1 ? ' line' : ' lines') + '</small></span>' + icon("arrow") +
+    '</button><button type="button" class="subtle icon" data-reveal="' + esc(pr.id) +
+    '" title="Open files" aria-label="Open files for ' + esc(pr.title) + '">' + icon("folder") + '</button></div>'
+  ).join("") || '<p class="hint">Add a clip to create your first dub.</p>';
+  if (html === lastLibraryHTML) return;
+  const list = $("library-projects");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+  list.innerHTML = lastLibraryHTML = html;
+  bindOpen();
+  if (focused) [...list.querySelectorAll("button")].find(b =>
+    (focused.open && b.dataset.open === focused.open) || (focused.reveal && b.dataset.reveal === focused.reveal)
+  )?.focus({preventScroll: true});
+}
 function libraryDialog() {
+  lastLibraryHTML = "";
   modal(
     "library",
-    "Project library",
-    '<div class="list">' +
-      (library.projects
-        .map(
-          (pr) =>
-            '<button class="library-row" data-open="' +
-            esc(pr.id) +
-            '"><span><strong>' +
-            esc(pr.title) +
-            "</strong><small>" +
-            timeLabel(pr.duration) +
-            " · Local project</small></span>" +
-            icon("arrow") +
-            "</button>",
-        )
-        .join("") ||
-        '<p class="hint">Prepare a clip or open the sample duet.</p>') +
-      "</div>" +
+    "Dub library",
+    '<div class="list" id="library-projects"></div>' +
       '<div class="buttons"><button id="lib-demo">Open demo</button><button id="lib-add">' +
       icon("plus") +
       "Add clip</button></div>" +
@@ -1930,7 +2004,7 @@ function libraryDialog() {
       esc(library.folder) +
       '</p><div class="buttons"><button id="folder" class="subtle">Change folder</button><button id="quit" class="subtle">Quit studio</button></div></div>',
   );
-  bindOpen();
+  refreshLibraryProjects();
   $("lib-add").onclick = () => addDialog();
   $("lib-demo").onclick = handle(openDemo);
   $("folder").onclick = handle(async () => {
@@ -1960,10 +2034,11 @@ function libraryDialog() {
     window.close();
   });
 }
-$("library").onclick = handle(async () => {
+async function openLibrary() {
   await poll();
   libraryDialog();
-});
+}
+$("library").onclick = handle(openLibrary);
 async function submitInstall(id, revision, castMapping) {
   if (p?.id === id) await flush();
   await api("install", { id, revision, castMapping });

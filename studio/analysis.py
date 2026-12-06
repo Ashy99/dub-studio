@@ -235,12 +235,89 @@ def speaker_turns(audio, segment, embedding, *, speaker_count=None):
     samples, rate = sf.read(audio, dtype="float32")
     if rate != detector.sample_rate:
         raise ValueError("Unexpected speaker analysis sample rate.")
-    segments = detector.process(samples).sort_by_start_time()
-    return [
-        (float(x.start), float(x.end), int(x.speaker))
-        for x in segments
-        if x.end - x.start >= 0.12
-    ]
+    turns = _detected_turns(detector, samples, rate, speaker_count)
+    if speaker_count == 2 and _same_solo_voice(turns, samples, rate, cfg.embedding):
+        return [(a, b, 0) for a, b, _ in turns]
+    return turns
+
+
+def _detected_turns(detector, samples, rate, speaker_count):
+    duration = len(samples) / rate
+
+    def detect(pcm):
+        return [
+            (float(x.start), min(float(x.end), duration), int(x.speaker))
+            for x in detector.process(pcm).sort_by_start_time()
+            if min(x.end, duration) - x.start >= 0.12
+        ]
+
+    turns = detect(samples)
+    if speaker_count is None:
+        return turns
+    if speaker_count == 1:
+        merged = []
+        for start, end, _ in turns:
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end), 0)
+            else:
+                merged.append((start, end, 0))
+        return merged
+    ids = sorted({who for _, _, who in turns})
+    if len(ids) > speaker_count and duration <= 10:
+        # Sherpa's single-window fast path emits local segmentation IDs and
+        # skips clustering. A second window invokes the configured embedder.
+        import numpy as np
+
+        clustered = detect(np.pad(samples, (0, 12 * rate - len(samples))))
+        if clustered:
+            turns = clustered
+            ids = sorted({who for _, _, who in turns})
+    # Single-window IDs can begin at 1 or contain gaps (e.g. 0 and 2).
+    dense = {who: i for i, who in enumerate(ids)}
+    return [(start, end, dense[who]) for start, end, who in turns]
+
+
+def _same_solo_voice(turns, samples, rate, embedding):
+    # A forced clusterer can split a single narrator. Require several clean,
+    # independent utterances on each side; don't discard an untested voice.
+    if not 4 <= len(turns) <= 8 or any(not 0.8 <= b - a <= 5 for a, b, _ in turns):
+        return False
+    if any(left[1] > right[0] for left, right in zip(turns, turns[1:])):
+        return False
+    labels = [who for _, _, who in turns]
+    if set(labels) != {0, 1} or min(labels.count(0), labels.count(1)) < 2:
+        return False
+
+    import numpy as np
+    import sherpa_onnx as sh
+
+    try:
+        extractor = sh.SpeakerEmbeddingExtractor(embedding)
+        vectors = []
+        for a, b, _ in turns:
+            stream = extractor.create_stream()
+            stream.accept_waveform(rate, samples[int(a * rate) : int(b * rate)])
+            stream.input_finished()
+            if not extractor.is_ready(stream):
+                return False
+            vector = np.asarray(extractor.compute(stream))
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm < 1e-8:
+                return False
+            vectors.append(vector / norm)
+    except (RuntimeError, ValueError):
+        # The existing diarization still supplies usable speaker identities.
+        return False
+
+    vectors = np.stack(vectors)
+    # Cosine similarity of every distinct utterance pair must clear a high
+    # floor, including within each group. One close match cannot merge actors.
+    similarities = vectors @ vectors.T
+    if similarities[np.triu_indices(len(turns), 1)].min() < 0.60:
+        return False
+    labels = np.asarray(labels)
+    first, second = (vectors[labels == who].mean(axis=0) for who in (0, 1))
+    return first @ second >= 0.80 * np.linalg.norm(first) * np.linalg.norm(second)
 
 
 def transcription_mode(options):
@@ -250,41 +327,80 @@ def transcription_mode(options):
     return mode
 
 
-def transcribe(audio, language, report, *, mode="fast", return_language=False, word_times=None, windows=None):
-    import soundfile as sf
-    from faster_whisper import WhisperModel
+class MediumDownloadRequired(ValueError):
+    pass
+
+
+MODEL_FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json"]
+
+
+def _missing_model_files(path):
+    missing = []
+    for filename in ("model.bin", "config.json", "tokenizer.json"):
+        try:
+            file = path / filename
+            size = file.stat().st_size
+            if not size or not file.is_file():
+                missing.append(filename)
+            elif filename.endswith(".json"):
+                content = json.loads(file.read_bytes())
+                if not isinstance(content, dict) or not content or (filename == "tokenizer.json" and not content.get("model")):
+                    missing.append(filename)
+        except (ValueError, OSError):
+            missing.append(filename)
+    try:
+        if not any(f.is_file() and f.stat().st_size for f in (path / "vocabulary.txt", path / "vocabulary.json")):
+            missing.append("vocabulary.txt")
+    except OSError:
+        missing.append("vocabulary.txt")
+    return missing
+
+
+def cached_transcription_model(name):
     from huggingface_hub import snapshot_download
 
+    try:
+        path = Path(snapshot_download("Systran/faster-whisper-" + name, local_files_only=True,
+                                      allow_patterns=MODEL_FILES))
+        return None if _missing_model_files(path) else path
+    except (OSError, ValueError):
+        return None
+
+
+def transcribe(audio, language, report, *, mode="fast", return_language=False, word_times=None,
+               windows=None, allow_medium_download=False):
+    import soundfile as sf
+    from faster_whisper import WhisperModel
     if mode == "accurate":
         names = ["medium"]
     else:
         # Preserve the fast import's existing cache preference for English.
         names = ["small.en", "small", "medium"] if language == "en" else ["small", "medium"]
-    chosen = None
     for name in names:
-        try:
-            cached = Path(
-                snapshot_download(
-                    "Systran/faster-whisper-" + name,
-                    local_files_only=True,
-                    allow_patterns=[
-                        "config.json",
-                        "model.bin",
-                        "tokenizer.json",
-                        "vocabulary.*",
-                        "preprocessor_config.json",
-                    ],
-                )
+        chosen = cached_transcription_model(name)
+        if chosen:
+            break
+    if chosen:
+        report(f"Loading local Whisper {name} model…")
+    elif mode == "accurate":
+        if allow_medium_download is not True:
+            raise MediumDownloadRequired(
+                "Whisper Medium is missing or incomplete on this PC. Start the import again "
+                "and approve the Medium download, or choose Fast."
             )
-            if (cached / "model.bin").is_file():
-                chosen = str(cached)
-                break
-        except (OSError, ValueError):
-            pass
-    action = "Loading" if chosen else "Downloading"
-    report(f"{action} local Whisper {name if chosen else names[0]} model…")
+        from huggingface_hub import snapshot_download
+
+        report("Downloading local Whisper medium model…")
+        chosen = Path(snapshot_download("Systran/faster-whisper-medium", allow_patterns=MODEL_FILES))
+        missing = _missing_model_files(chosen)
+        if missing:
+            raise RuntimeError("The Whisper Medium download is incomplete (" + ", ".join(missing) +
+                               "). Retry the download or choose Fast.")
+    else:
+        report(f"Downloading local Whisper {names[0]} model…")
     decoder = WhisperModel(
-        chosen or names[0], device="cpu", compute_type="int8", cpu_threads=CPU
+        str(chosen) if chosen else names[0], device="cpu", compute_type="int8", cpu_threads=CPU,
+        local_files_only=chosen is not None,
     )
     samples, rate = sf.read(audio, dtype="float32")
     if rate != 16000 or samples.ndim != 1:

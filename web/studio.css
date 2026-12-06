@@ -955,6 +955,13 @@ dialog {
 dialog::backdrop {
   background: #070b12a8;
 }
+#model-download form { padding: 16px 18px; }
+#model-download p { margin: 0 0 18px; line-height: 1.5; }
+#model-download [value="cancel"] { margin-inline-end: auto; }
+@media (max-width: 400px) {
+  #model-download .dialog-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  #model-download .primary { grid-column: 1 / -1; }
+}
 dialog.marking-speakers { width: min(680px, 94vw); }
 #speaker-marker-review { min-width: 0; }
 #speaker-marker-review .marker-stage {
@@ -1116,6 +1123,19 @@ dialog.marking-speakers { width: min(680px, 94vw); }
 .list {
   display: grid;
   gap: 8px;
+}
+.activity-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.saved-dub {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
 }
 .library-row,
 .job-row {
@@ -1336,7 +1356,7 @@ input[type="range"] {
   }
 }
 @media (max-width: 470px) {
-  #library .ico,
+  .topbar button .ico,
   .zoom .ico,
   .shortcuts,
   .brand img {
@@ -1353,6 +1373,13 @@ input[type="range"] {
   }
   .topbar {
     height: 50px;
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .topbar .brand {
+    margin-right: 0;
+    font-size: 14px;
+    white-space: nowrap;
   }
   .transport {
     padding: 0 7px;

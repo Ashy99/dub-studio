@@ -96,7 +96,8 @@ def bounded_lines(rows, windows, duration):
     return result
 
 
-def try_duet(guide: Path, segments: list, language: str, temp: Path, report, *, mode="fast"):
+def try_duet(guide: Path, segments: list, language: str, temp: Path, report, *, mode="fast",
+             allow_medium_download=False):
     import numpy as np
     import soundfile as sf
 
@@ -160,7 +161,8 @@ def try_duet(guide: Path, segments: list, language: str, temp: Path, report, *, 
         quiet_scale = max(1.0, float(np.max(np.abs(lane))) / 0.95)
         audio = temp / f"voice-{who}-16k.wav"
         sf.write(audio, lane / quiet_scale, rate, subtype="PCM_16")
-        draft, detected = analysis.transcribe(audio, language, report, mode=mode, return_language=True)
+        draft, detected = analysis.transcribe(audio, language, report, mode=mode, return_language=True,
+                                              allow_medium_download=allow_medium_download)
         lines = bounded_lines(draft, turns[i], len(lane) / rate)
         if not lines:
             return [], None

@@ -228,6 +228,17 @@ class WordHandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             audio = Path(tmp) / "line.wav"
             sf.write(audio, [0.0] * 1600, 16000)
+            downloaded = Path(tmp) / "medium"
+            downloaded.mkdir()
+            for name, data in {"model.bin": "weights", "config.json": '{"lang_ids": [1]}',
+                               "tokenizer.json": '{"model":{"type":"BPE"}}', "vocabulary.txt": "word"}.items():
+                (downloaded / name).write_text(data)
+
+            def snapshot(repo, *, local_files_only=False, **_):
+                if local_files_only:
+                    raise FileNotFoundError
+                self.assertEqual(repo, "Systran/faster-whisper-medium")
+                return str(downloaded)
             for mode, language, model, beam in (
                 ("fast", "en", "small.en", 2),
                 ("fast", "auto", "small", 2),
@@ -238,7 +249,7 @@ class WordHandoffTests(unittest.TestCase):
                     self.subTest(mode=mode, language=language),
                     patch(
                         "huggingface_hub.snapshot_download",
-                        side_effect=FileNotFoundError,
+                        side_effect=snapshot,
                     ),
                     patch("faster_whisper.WhisperModel") as loader,
                 ):
@@ -247,9 +258,9 @@ class WordHandoffTests(unittest.TestCase):
                     decoder.transcribe.return_value = ([], info)
                     messages = []
                     prepare.analysis.transcribe(
-                        audio, language, messages.append, mode=mode
+                        audio, language, messages.append, mode=mode, allow_medium_download=True
                     )
-                    self.assertEqual(loader.call_args.args, (model,))
+                    self.assertEqual(loader.call_args.args, (str(downloaded) if mode == "accurate" else model,))
                     self.assertEqual(loader.call_args.kwargs["device"], "cpu")
                     self.assertEqual(loader.call_args.kwargs["compute_type"], "int8")
                     self.assertEqual(

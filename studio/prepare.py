@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import analysis, captions, handoffs, speaker_hints
+from . import analysis, captions, counted_cast, handoffs, speaker_hints
 from .project import cue, library, project_dir, role, save, tool, uid
 
 
@@ -360,7 +360,22 @@ def intersect(a, b, s, e):
     return max(0, min(b, e) - max(a, s))
 
 
-def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=None, review_reasons=None):
+def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=None, review_reasons=None,
+           speaker_count=None):
+    if speaker_count is not None:
+        segments, aliases = counted_cast.valid_turns(segments, duration)
+        word_speakers = {i: aliases[who] for i, who in (word_speakers or {}).items()
+                         if type(who) in (int, str) and who in aliases}
+    return _assign_turns(rows, segments, duration, draft, hints=hints, word_speakers=word_speakers,
+                         review_reasons=review_reasons, speaker_count=speaker_count)
+
+
+def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, review_reasons, speaker_count):
+    if speaker_count is not None:
+        pool, lines, inferred, sounding = counted_cast.assign(
+            rows, segments, speaker_count, draft, hints, word_speakers or {}, review_reasons or {})
+        add_overlaps(lines, inferred, sounding, duration, lambda slot: pool[slot]["id"], extend_tail=False)
+        return counted_cast.used_tracks(pool, lines), sorted(lines, key=lambda c: (c["start"], c["end"]))
     # Cluster identities are anonymous. Match clusters to names only when
     # timed, already-labelled lines provide consistent evidence.
     votes = defaultdict(Counter)
@@ -453,6 +468,22 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
         cues.append(line)
         if draft or not label:
             inferred.add(line["id"])
+    def overlap_track(who):
+        name = speaker(who)
+        if names and who not in names:
+            name = "Overlapping voice"
+        detected = who not in sample_clusters and (draft or who not in names)
+        return track(name, detected)
+
+    add_overlaps(cues, inferred, segments, duration, overlap_track, extend_tail=not hints)
+    used = {c["role"] for c in cues}
+    tracks = {k: v for k, v in tracks.items() if v["id"] in used}
+    if not tracks:
+        track("Unassigned", True)
+    return list(tracks.values()), sorted(cues, key=lambda c: (c["start"], c["end"]))
+
+
+def add_overlaps(cues, inferred, segments, duration, overlap_track, *, extend_tail):
     # Re-evaluate at every subtitle AND voice boundary. Two consecutive ASR
     # lines only cover one voice during the portion where they alternate.
     boundaries = {0, duration}
@@ -476,16 +507,9 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
         for who in sounding:
             if len(filled) >= len(sounding):
                 break
-            name = speaker(who)
-            if names and who not in names:
-                # An anonymous voice can change cluster across windows in a
-                # song. Keep one review lane for an uncertain second singer.
-                name = "Overlapping voice"
-            detected = who not in sample_clusters and (draft or who not in names)
-            known = tracks.get((name.casefold(), detected))
-            if known and known["id"] in filled:
+            lane = overlap_track(who)
+            if lane in filled:
                 continue
-            lane = track(name, detected)
             filled.add(lane)
             ranges = gaps[lane]
             if ranges and a <= ranges[-1][1] + 0.025:
@@ -504,7 +528,7 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
                     for c in reversed(cues)
                     if c["role"] == lane
                     and c["id"] in inferred
-                    and not hints
+                    and extend_tail
                     and -0.001 <= a - c["end"] <= 0.04
                     and b - c["end"] <= 0.45
                 ),
@@ -518,11 +542,6 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
                 marker = cue(round(a, 3), round(b, 3), "", lane, True)
                 marker["reviewReason"] = "A second voice is audible here. Check its words."
                 cues.append(marker)
-    used = {c["role"] for c in cues}
-    tracks = {k: v for k, v in tracks.items() if v["id"] in used}
-    if not tracks:
-        track("Unassigned", True)
-    return list(tracks.values()), sorted(cues, key=lambda c: (c["start"], c["end"]))
 
 
 def clip_request(options):
@@ -710,6 +729,7 @@ def prepare_clip(options, directory, temp, report, metadata=None):
 def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None):
     before = time.monotonic()
     mode = analysis.transcription_mode(options)
+    allow_medium = mode == "accurate" and options.get("allowMediumDownload") is True
     source, start, length, language = clip_request(options)
     speaker_count = options.get("speakerCount")
     if speaker_count in (None, ""):
@@ -717,6 +737,8 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
     elif type(speaker_count) is not int or not 1 <= speaker_count <= 8:
         raise ValueError("Choose a speaker count from 1 to 8 or leave it on Auto.")
     hints = speaker_hints.validate_hints(options.get("speakerHints"), length)
+    if speaker_count:
+        counted_cast.check_names((hint["name"] for hint in hints), speaker_count)
     key = project_id or uid()
     directory = project_dir(key)
     directory.mkdir(parents=True)
@@ -771,7 +793,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                         + str(exc)[:250]
                     )
             rows = named_rows(raw, mapping, start, duration)
-            word_times = [] if mode == "accurate" else None
+            word_times = [] if mode == "accurate" or (speaker_count or 0) > 1 else None
             caption_source = "Timed captions" if rows else "Local Whisper"
             mono = temp / "voices-16k.wav"
             # The game can use an authored cast sheet directly, including any
@@ -791,11 +813,14 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                     segments = analysis.recognize_speakers(mono, report, speaker_count=speaker_count)
                 except Exception as exc:
                     notes.append("Speaker detection failed. " + str(exc)[:250])
+            if speaker_count:
+                segments, _ = counted_cast.valid_turns(segments, duration)
             if not rows and separated and len({who for _, _, who in segments}) == 2:
                 try:
                     from .duet import try_duet
 
-                    candidate, detected = try_duet(guide, segments, language, temp, report, mode=mode)
+                    candidate, detected = try_duet(guide, segments, language, temp, report, mode=mode,
+                                                   allow_medium_download=allow_medium)
                     rows = [
                         (max(0, a), min(duration, b), text, name)
                         for a, b, text, name in candidate
@@ -804,6 +829,8 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                     if rows:
                         source_language = detected
                         caption_source = "Local Whisper · stereo duet"
+                except analysis.MediumDownloadRequired:
+                    raise
                 except Exception as exc:
                     notes.append(
                         "Stereo duet analysis was unavailable; used the full vocal mix. "
@@ -812,12 +839,15 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
             if not rows:
                 try:
                     draft, detected = analysis.transcribe(
-                        mono, language, report, mode=mode, return_language=True, word_times=word_times
+                        mono, language, report, mode=mode, return_language=True, word_times=word_times,
+                        allow_medium_download=allow_medium
                     )
                     source_language = detected or source_language
                     rows = named_rows(draft, {}, 0, duration)
                     if not rows:
                         notes.append("No words were detected in this section.")
+                except analysis.MediumDownloadRequired:
+                    raise
                 except Exception as exc:
                     if mode == "accurate":
                         raise RuntimeError(
@@ -827,21 +857,23 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                     caption_source = "Unavailable"
                     notes.append("Transcription failed. " + str(exc)[:250])
             word_speakers, review_reasons = {}, {}
-            if mode == "accurate":
+            if mode == "accurate" or (word_times and caption_source == "Local Whisper"):
                 possible_handoffs = handoffs.candidates(rows, segments)
                 windows = handoffs.decode_windows(possible_handoffs, duration)
                 if windows and caption_source == "Timed captions":
                     try:
                         report("Aligning words around speaker changes…")
                         analysis.transcribe(mono, language, report, mode=mode,
-                                            word_times=word_times, windows=windows)
+                                            word_times=word_times, windows=windows, allow_medium_download=allow_medium)
+                    except analysis.MediumDownloadRequired:
+                        raise
                     except Exception as exc:
                         notes.append("Could not align some speaker changes with Whisper medium. "
                                      "The captions are available to review. " + str(exc)[:180])
                 rows, word_speakers, review_reasons = handoffs.split_rows(
                     rows, possible_handoffs, word_times, segments
                 )
-            roles, cues = assign(
+            roles, cues = _assign_turns(
                 rows,
                 segments,
                 duration,
@@ -849,6 +881,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 hints=hints,
                 word_speakers=word_speakers,
                 review_reasons=review_reasons,
+                speaker_count=speaker_count,
             )
             report("Saving the timeline and waveforms…")
             peak_data = {
@@ -878,6 +911,8 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
             )
             if hints:
                 project["speakerHints"] = hints
+            if speaker_count:
+                project["speakerCount"] = speaker_count
             save(project)
         return key
     except BaseException:

@@ -220,6 +220,29 @@ class NamingFlowTests(unittest.TestCase):
         self.assertEqual(names[project["cues"][0]["role"]], "R2-D2")
         self.assertEqual(names[project["cues"][2]["role"]], "Mara")
 
+    def test_fixed_count_codex_names_tracks_and_flags_disagreement(self):
+        tracks = [role("Voice 1"), role("Voice 2")]
+        for track in tracks:
+            track["detectedName"] = track["name"]
+        turns = [0, 1, 0, 1, 0]
+        lines = [cue(i, i + 1, "Line", tracks[n]["id"]) for i, n in enumerate(turns)]
+        project = dict(id="duet", roles=tracks, cues=lines, speakerCount=2)
+        def name(*names):
+            suggestions = [{"cue": line["id"], "name": label} for line, label in zip(lines, names)]
+            with patch("studio.cast.suggest", return_value={"assignments": suggestions}), patch.object(server, "safe_save"):
+                server.name_draft_voices(project, "", lambda _: None)
+        # When both lanes claim one name, keep the two voices distinct for review.
+        name("Mara", "Mara", "Mara", "Mara", "Mara")
+        self.assertEqual([r["name"] for r in project["roles"]], ["Voice 1", "Voice 2"])
+        self.assertTrue(all(line["review"] for line in lines))
+        for line in lines:
+            line["review"] = False
+            line.pop("reviewReason", None)
+        name("Mara", "Kit", "MARA", "Kit", "Moira")
+        self.assertEqual([r["name"] for r in project["roles"]], ["Mara", "Kit"])
+        self.assertEqual([line["role"] for line in lines], [tracks[n]["id"] for n in turns])
+        self.assertEqual([line["review"] for line in lines], [False, False, False, False, True])
+
     def test_optional_step_bypassed_for_known_cast_or_when_disabled(self):
         for options in (
             dict(install=True),

@@ -19,7 +19,7 @@ import webbrowser
 from functools import lru_cache
 from .import_worker import ImportCancelled, prepared_import
 from . import speaker_preview
-from .analysis import transcription_mode
+from .analysis import cached_transcription_model, transcription_mode
 
 from .project import (
     ROOT,
@@ -139,7 +139,9 @@ def cancel_import(key):
                 canCancel=False,
                 canEdit=True,
             )
-        return {"options": copy.deepcopy(request.options)}
+        options = copy.deepcopy(request.options)
+        options.pop("allowMediumDownload", None)
+        return {"options": options}
 
 
 def job(fn, title, *, key=None, before_queue=None, import_request=None):
@@ -237,7 +239,10 @@ def open_demo():
 @lru_cache(maxsize=256)
 def project_summary(file, modified_ns):
     p = json.loads(file.read_text(encoding="utf8"))
-    return {k: p[k] for k in ("id", "title", "duration", "importReview", "trackNameReview") if k in p}
+    summary = {k: p[k] for k in ("id", "title", "duration", "importReview", "trackNameReview") if k in p}
+    summary["characters"] = len(p.get("roles", []))
+    summary["lines"] = len(p.get("cues", []))
+    return summary
 
 
 def preferred_transcription_mode():
@@ -313,7 +318,7 @@ def safe_save(p):
 
 def name_draft_voices(project, cast, report):
     """Optional one-click naming. Source-provided roles always take precedence."""
-    from .cast import suggest
+    from .cast import name_detected_tracks, suggest
 
     by_name = {r["name"].casefold(): r for r in project["roles"]}
     anonymous = {r["id"] for r in unnamed_tracks(project)}
@@ -327,6 +332,10 @@ def name_draft_voices(project, cast, report):
     report("Asking Codex to name the detected voices")
     prior_revision = project.get("revision", 0)
     suggestions = suggest(project, cast)["assignments"]
+    if project.get("speakerCount"):
+        if name_detected_tracks(project, eligible, suggestions):
+            safe_save(project)
+        return
     changed = False
     for assignment in suggestions:
         cue = eligible.pop(assignment["cue"], None)
@@ -504,6 +513,9 @@ def prepare_job(data):
     key = uid()
     data = copy.deepcopy(data)
     preview_id = data.pop("speakerPreview", None)
+    consent = data.pop("allowMediumDownload", False)
+    if type(consent) is not bool:
+        raise ValueError("Choose whether to allow the Whisper Medium download for this import.")
     request = ImportRequest(data)
     if preview_id:
         request.preview = speaker_preview.claim(preview_id, data)
@@ -511,7 +523,8 @@ def prepare_job(data):
 
     def run(report):
         reuse = {"preview_dir": request.preview.directory} if request.preview else {}
-        with prepared_import(data, key, report, request.stop, **reuse) as staged:
+        worker_options = {**data, "allowMediumDownload": True} if mode == "accurate" and consent else data
+        with prepared_import(worker_options, key, report, request.stop, **reuse) as staged:
             directory, warnings, result, game_stage = staged
             # Cancellation and publishing are mutually exclusive. All encoding
             # and inference have finished before either library is touched.
@@ -666,6 +679,15 @@ def review_action(route, data):
 
 
 def handle_api(route, data, query):
+    if route == "transcription-model":
+        return {"cached": cached_transcription_model("medium") is not None}
+    if route == "clear-completed":
+        with lock:
+            completed = [key for key, item in pending.items() if item["status"] == "ready"]
+            for key in completed:
+                del pending[key]
+                import_requests.pop(key, None)
+        return {"cleared": len(completed)}
     if route == "pick":
         return {"path": dialog("file")}
     if route == "folder":
@@ -840,6 +862,8 @@ class Handler(BaseHTTPRequestHandler):
             route, query = self.route()
             if route == "api/library":
                 return self.reply(inventory())
+            if route == "api/transcription-model":
+                return self.reply(handle_api("transcription-model", {}, query))
             if route == "api/ping":
                 return self.reply({"ok": True})
             if route == "api/speaker-preview":

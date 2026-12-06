@@ -16,8 +16,8 @@
       <button id="library" class="subtle">
         <i data-icon="library"></i>Library</button
       ><span class="bar-space"></span>
-      <button id="jobs" class="subtle" hidden>
-        <i data-icon="activity"></i><span id="jobs-name">Preparation</span>
+      <button id="jobs" class="subtle" title="Activity">
+        <i data-icon="activity"></i><span id="jobs-name">Activity</span>
       </button>
       <button id="add"><i data-icon="plus"></i>Add clip</button>
       <button id="export" class="primary" disabled>
@@ -166,6 +166,17 @@
         </button>
       </div>
       <div id="dialog-content"></div>
+    </dialog>
+    <dialog id="model-download" aria-labelledby="model-download-title" aria-describedby="model-download-detail">
+      <div class="dialog-head"><h2 id="model-download-title">Download Whisper Medium?</h2></div>
+      <form method="dialog">
+        <p id="model-download-detail">If this import needs Whisper Medium, Studio will download about 1.5 GB. You can stop it in Activity. Future clips reuse the model on this PC.</p>
+        <div class="dialog-actions">
+          <button value="cancel" class="subtle" autofocus>Cancel</button>
+          <button value="fast">Use Fast</button>
+          <button value="download" class="primary">Download &amp; continue</button>
+        </div>
+      </form>
     </dialog>
     <input type="file" id="take-input" accept="audio/*,.m4a,.webm" hidden />
     <script type="module" src="app.js"></script>
