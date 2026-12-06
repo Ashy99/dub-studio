@@ -83,7 +83,7 @@ def used_tracks(pool, lines):
     return tracks
 
 
-def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, voice_matches=None, voice_marks=None):
+def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, voice_matches=None, voice_marks=None, provisional=None):
     # A stereo row was decoded on an isolated channel tied to an actual cluster.
     stereo = bool(
         draft
@@ -230,7 +230,7 @@ def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, v
                 slot,
             )
 
-        slot = direct.get(i)
+        slot = slots[cast_name_key(provisional[i])] if provisional and i in provisional else direct.get(i)
         if brackets and reasons.get(i) in uncertain_match and i not in (voice_matches or {}):
             # A cluster can represent different characters in different passages.
             # Keep the review flag and use the two local marks for this passage only.

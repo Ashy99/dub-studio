@@ -62,3 +62,20 @@ test("dense overlaps, adjacency, and legacy files with conflicting slot hints", 
   assert.equal(after.timelineSlot, 0);
   assert.equal(layout.dropSlot(after, "mara", 3.999, 5), 20);
 });
+
+test("copy previews reserve originals, multi-clip overlaps and unrelated residents", () => {
+  const layout = new OverlapLayout();
+  const a = line("a", "mara", 1, 4), b = line("b", "mara", 2, 5), c = line("c", "kit", 1, 7);
+  const p = {id:"duet", cues:[a,b,c]};
+  layout.update(p);
+  const before = structuredClone(p.cues);
+  assert.deepEqual([...layout.dropSlots([a,b], "mara", .5, true).values()], [2, 3]);
+  assert.deepEqual([...layout.dropSlots([a,b], "mara", .5).values()], [0, 1]);
+  assert.deepEqual([...layout.dropSlots([a], "mara", 4, true).values()], [0]);
+  const projected = layout.dropSlots([a,b], "kit", 1, true);
+  p.cues.push(...[a,b].map(c => ({...c, id:"copy-" + c.id, role:"kit", start:c.start + 1, end:c.end + 1,
+    timelineSlot:projected.get(c.id)})));
+  layout.update(p);
+  assert.deepEqual(p.cues.slice(0,3), before);
+  assert.deepEqual(p.cues.slice(3).map(c => c.timelineSlot), [1, 2]);
+});

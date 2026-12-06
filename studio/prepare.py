@@ -371,11 +371,11 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
 
 
 def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, review_reasons, speaker_count,
-                  voice_matches=None, voice_marks=None):
+                  voice_matches=None, voice_marks=None, provisional=None):
     if speaker_count is not None:
         pool, lines, inferred, sounding = counted_cast.assign(
             rows, segments, speaker_count, draft, hints, word_speakers or {}, review_reasons or {},
-            voice_matches=voice_matches, voice_marks=voice_marks)
+            voice_matches=voice_matches, voice_marks=voice_marks, provisional=provisional)
         add_overlaps(lines, inferred, sounding, duration, lambda slot: pool[slot]["id"], extend_tail=False)
         return counted_cast.used_tracks(pool, lines), sorted(lines, key=lambda c: (c["start"], c["end"]))
     # Cluster identities are anonymous. Match clusters to names only when
@@ -448,7 +448,9 @@ def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, revi
         name = label or (speaker(lead) if lead is not None else "Unassigned")
         detected = draft or (not label and lead not in names)
         reason = "No speaker could be identified here." if not label and lead is None else ""
-        if i in sample_lines:
+        if provisional and i in provisional:
+            name, detected = provisional[i], False
+        elif i in sample_lines:
             name, detected = sample_lines[i], False
             reason = ""
         elif i in ambiguous_lines:
@@ -879,12 +881,19 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                     rows, possible_handoffs, word_times, segments
                 )
             draft_speech = caption_source.startswith("Local Whisper")
-            voice_matches, voice_marks = {}, None
+            voice_matches, voice_marks, provisional = {}, None, {}
             if hints and caption_source != "Local Whisper · stereo duet":
+                def original_mix():
+                    original = temp / "original-16k.wav"
+                    ffmpeg(["-i", directory / "clip.mp4", "-vn", "-ar", "16000", "-ac", "1", original])
+                    return original
+
                 voice_matches, uncertain_voices, voice_marks = voice_references.match(
                     mono, rows, segments, hints, draft=draft_speech, report=report, notes=notes,
-                    speaker_count=speaker_count,
+                    speaker_count=speaker_count, original_mix=original_mix if separated else None, provisional=provisional,
                 )
+                # Existing handoff/overlap warnings take precedence over a solo ranking.
+                provisional = {i: name for i, name in provisional.items() if i not in review_reasons}
                 review_reasons = {**uncertain_voices, **review_reasons}
             roles, cues = _assign_turns(
                 rows,
@@ -897,6 +906,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 speaker_count=speaker_count,
                 voice_matches=voice_matches,
                 voice_marks=voice_marks,
+                provisional=provisional,
             )
             if identify or caption_source.startswith("Local Whisper"):
                 from .line_timing import player_window

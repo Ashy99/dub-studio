@@ -157,8 +157,8 @@ export class Timeline {
   dropSlot(cue, role, start, end) {
     return this.overlaps.dropSlot(cue, role, start, end);
   }
-  dropSlots(cues, role, delta) {
-    return this.overlaps.dropSlots(cues, role, delta);
+  dropSlots(cues, role, delta, copy = false) {
+    return this.overlaps.dropSlots(cues, role, delta, copy);
   }
   revealSlot(role, slot) {
     const rail = this.rails.get(role);
@@ -482,15 +482,18 @@ export class Timeline {
   bind() {
     const scroller = this.root.parentElement;
     let suppressClick = false, handleRightPress = false;
-    // Edge can send contextmenu before or after pointerup. Mouse menus open
-    // on release so a right drag can travel over buttons without opening one.
-    scroller.addEventListener("contextmenu", e => {
-      if (handleRightPress && e.button === 2 && (e.clientX || e.clientY)) {
+    // On Windows, the native event can arrive after pointerup, targeted at
+    // the menu we just placed under the pointer (outside the scroller).
+    document.addEventListener("contextmenu", e => {
+      if (handleRightPress && e.button === 2) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
     }, true);
-    scroller.addEventListener("keydown", () => { handleRightPress = false; });
+    const resetRightPress = () => { handleRightPress = false; };
+    document.addEventListener("pointerdown", resetRightPress, true);
+    document.addEventListener("keydown", resetRightPress, true);
+    window.addEventListener("blur", resetRightPress);
     this.root.addEventListener("pointermove", e => {
       if (this.host.tool !== "razor") return;
       const rail = e.target.closest(".rail");
@@ -529,7 +532,6 @@ export class Timeline {
     scroller.addEventListener("pointerdown", (e) => {
       const rail = e.target.closest(".rail"),
         p = this.host.project;
-      handleRightPress = false;
       if (!p || !e.isPrimary || this.host.recording || this.cancelGesture) return;
       suppressClick = false;
       if (e.target.closest(".track-head input")) return;
@@ -638,7 +640,8 @@ export class Timeline {
     if (!el.isConnected) return;
 
     const root = this.root, scroller = root.parentElement;
-    const pointer = down.pointerId, edge = down.target.closest("[data-edge]")?.dataset.edge;
+    const pointer = down.pointerId, copy = down.altKey && down.pointerType !== "touch";
+    const edge = !copy && down.target.closest("[data-edge]")?.dataset.edge;
     const selected = this.host.selectedIds;
     const group = !edge && selected.has(cue.id)
       ? project.cues.filter(c => selected.has(c.id)) : [cue];
@@ -658,14 +661,14 @@ export class Timeline {
 
     const startFeedback = () => {
       dragging = true;
-      scroller.classList.add(edge ? "trimming-cue" : "moving-cue");
+      scroller.classList.add(edge ? "trimming-cue" : copy ? "copying-cue" : "moving-cue");
       for (const member of group) {
         const marker = document.createElement("div");
         marker.className = "cue-drop-marker";
         marker.dataset.forCue = member.id;
         marker.setAttribute("aria-hidden", "true");
         markers.push(marker);
-        if (!edge) {
+        if (!edge && !copy) {
           const source = root.querySelector(`[data-cue="${CSS.escape(member.id)}"]`);
           source.classList.add("cue-drag-source");
           sources.push(source);
@@ -691,8 +694,10 @@ export class Timeline {
       const x = point.clientX, y = point.clientY;
       delta = timeAt(x) - anchor;
       if (point.shiftKey) delta = Math.round(delta * 10) / 10;
+      if (!edge) delta = round(clamp(delta, -firstStart, project.duration - lastEnd));
       const hit = document.elementFromPoint(x, y)?.closest(".rail[data-role]");
-      const dest = edge ? rail : hit && root.contains(hit) ? hit : null;
+      const unchanged = copy && hit && !delta && group.every(c => c.role === hit.dataset.role);
+      const dest = edge ? rail : hit && !unchanged && root.contains(hit) ? hit : null;
       if (dest !== target) {
         target?.parentElement.classList.remove("cue-drop-target");
         for (const marker of markers) marker.remove();
@@ -705,7 +710,6 @@ export class Timeline {
       if (edge === "left") nextStart = round(clamp(start + delta, minStart, end - 0.03));
       else if (edge === "right") nextEnd = round(clamp(end + delta, start + 0.03, project.duration));
       else {
-        delta = round(clamp(delta, -firstStart, project.duration - lastEnd));
         nextStart = round(start + delta);
         nextEnd = round(end + delta);
         lift.style.transform = `translate3d(${x - grabX}px, ${y - grabY - 4}px, 0)`;
@@ -713,11 +717,11 @@ export class Timeline {
       }
       const pct = sec => (sec * 100 / project.duration) + "%";
       if (edge) Object.assign(el.style, { left: pct(nextStart), width: pct(nextEnd - nextStart) });
-      let caption = "Release to cancel";
+      let caption = unchanged ? "Drag to a new time or voice" : "Release to cancel";
       if (target) {
         const roleId = target.dataset.role;
         slots = edge ? new Map([[cue.id, this.dropSlot(cue, roleId, nextStart, nextEnd)]])
-                     : this.dropSlots(group, roleId, delta);
+                     : this.dropSlots(group, roleId, delta, copy);
         let rows = this.displayRows.get(roleId);
         let rowStep = parseFloat(target.parentElement.style.getPropertyValue("--row-step"));
         if (!rows.size) {
@@ -740,7 +744,9 @@ export class Timeline {
         });
         const rowHint = addsRow ? " · New overlap row" : "";
         const roleName = project.roles.find(r => r.id === roleId).name;
-        caption = (group.length > 1 ? group.length + " clips · " : "") + roleName + rowHint + " · " + timeLabel(edge === "right" ? nextEnd : nextStart);
+        const prefix = copy ? (group.length === 1 ? "Copy clip" : "Copy " + group.length + " clips") + " · "
+          : group.length > 1 ? group.length + " clips · " : "";
+        caption = prefix + roleName + rowHint + " · " + timeLabel(edge === "right" ? nextEnd : nextStart);
       }
       if (label.textContent !== caption) label.textContent = caption;
       const labelX = clamp(x + 12, 5, window.innerWidth - label.offsetWidth - 5);
@@ -771,6 +777,7 @@ export class Timeline {
       point = ev;
       if (!dragging) {
         if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < 4) return;
+        if (copy && !this.host.canCopy(group.length)) { cleanup(); return; }
         startFeedback();
       }
       preview();
@@ -785,7 +792,7 @@ export class Timeline {
       label?.remove();
       lift?.remove();
       target?.parentElement.classList.remove("cue-drop-target");
-      scroller.classList.remove("moving-cue", "trimming-cue");
+      scroller.classList.remove("moving-cue", "trimming-cue", "copying-cue");
       if (edge && dragging) {
         el.style.left = (100 * start / project.duration) + "%";
         el.style.width = (100 * duration / project.duration) + "%";
@@ -795,6 +802,7 @@ export class Timeline {
     const up = ev => {
       if (ev.pointerId !== pointer) return;
       move(ev);
+      if (!this.cancelGesture) return;
       const role = target?.dataset.role;
       cleanup();
       if (project !== this.host.project || this.host.recording) return;
@@ -809,9 +817,9 @@ export class Timeline {
           cue.end = nextEnd;
           cue.timelineSlot = slots.get(cue.id);
         });
-      } else this.host.commitMove(ids, { role, delta, slots, primary: cue.id });
+      } else if (!this.host.commitMove(ids, {role, delta, slots, primary:cue.id, copy})) return;
       this.revealSlot(role, slots.get(cue.id));
-      root.querySelector(`[data-cue="${CSS.escape(cue.id)}"]`)?.focus({preventScroll: true});
+      root.querySelector(`[data-cue="${CSS.escape(this.host.selected)}"]`)?.focus({preventScroll: true});
     };
     this.cancelGesture = cleanup;
     root.setPointerCapture(pointer);

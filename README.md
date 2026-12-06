@@ -12,4 +12,6 @@ For a 2-minute video, it takes about 15 minutes on average to go from a YouTube 
 
 Open **Library** to revisit your saved dubs. **Activity → Clear completed** clears finished jobs and keeps the dubs in your library.
 
-In the timeline, press **C** and click a caption to cut it. **V** returns to selection. Drag with **Range** and choose **Caption range** to transcribe just that section, or **Trim** to keep the section as a new project. Right-click a caption and choose **Harmonise caption** to give multiple voices the same line or record several parts on one track.
+In the timeline, press **C** and click a caption to cut it. **V** returns to selection. **Alt-drag** a caption or a selection to copy it to another time or voice track. Right-click a caption and choose **Harmonise caption** to give several voices the same line or record multiple parts on one track.
+
+Drag with **Range** and choose **Caption range** to transcribe just that section, or **Trim** to keep the section as a new project.

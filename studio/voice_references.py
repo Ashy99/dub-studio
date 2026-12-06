@@ -147,7 +147,69 @@ def _identify(voice, profiles, complete):
     return name, None
 
 
-def match(audio, rows, turns, hints, *, draft, report, notes, speaker_count=None, partial=False):
+def _stable_rank(scores):
+    best = max(scores, key=lambda name: sum(scores[name]))
+    vocal, original = scores[best]
+    if min(vocal, original) < 0.22:
+        return None
+    for name, (other_vocal, other_original) in scores.items():
+        if name == best:
+            continue
+        v, m = vocal - other_vocal, original - other_original
+        # A weak tie can flip with a small change in the mix. The same candidate
+        # must still win if either recording receives twice the other's weight.
+        if min(2 * v + m, v + 2 * m) <= 1e-6:
+            return None
+    return best
+
+
+def _rank_uncertain(targets, reasons, references, turns, hints, guide, original_mix, report, notes):
+    """Suggest a lane when multiple marked characters share one uninterrupted detector turn."""
+    comparisons = {}
+    for i, (a, b) in targets.items():
+        if reasons.get(i) not in (WEAK, TIED, NO_PROFILE):
+            continue
+        if any(_overlap(a, b, h["start"], h["end"]) > 0 for h in hints):
+            continue
+        active = [(s, e) for s, e, _ in turns if a < e and s < b]
+        if len(active) != 1:
+            continue
+        start, end = active[0]
+        candidates = [name for name, examples in references.items()
+                      if any(start <= span[0] and span[1] <= end for span, _, _ in examples)]
+        if len(candidates) > 1:
+            comparisons[i] = (a, b, candidates)
+    if not comparisons:
+        return {}
+    try:
+        mix = _load_encoder(original_mix(), report)
+    except (OSError, ValueError, RuntimeError) as exc:
+        notes.append("Could not compare the original mix for uncertain voices. " + str(exc)[:180])
+        return {}
+    guesses = {}
+    for i, (a, b, candidates) in comparisons.items():
+        vocal, original = guide(a, b), mix(a, b)
+        if vocal is None or original is None:
+            continue
+        scores = {}
+        for name in candidates:
+            # Compare the same audio windows in both recordings. Include the
+            # character's other solo examples, including performances in other shots.
+            pairs = [(guide(*span), mix(*span)) for span, _, _ in references[name]]
+            valid = [(u, v) for u, v in pairs if u is not None and v is not None]
+            if valid:
+                scores[name] = (sum(float(vocal @ u) for u, _ in valid) / len(valid),
+                                sum(float(original @ v) for _, v in valid) / len(valid))
+        if len(scores) != len(candidates):
+            continue
+        best = _stable_rank(scores)
+        if best is not None:
+            guesses[i] = best
+    return guesses
+
+
+def match(audio, rows, turns, hints, *, draft, report, notes, speaker_count=None, partial=False,
+          original_mix=None, provisional=None):
     """Return confident row names, review reasons and marks usable beyond their own line."""
     windows = rows if draft else spoken_windows(rows)
     targets = {}
@@ -214,8 +276,6 @@ def match(audio, rows, turns, hints, *, draft, report, notes, speaker_count=None
         if missing:
             notes.append("Studio could not build a reliable voice reference for " + ", ".join(missing)
                          + ". Check their returning lines by ear.")
-    if not profiles:
-        return {}, {**reasons, **dict.fromkeys(targets, NO_PROFILE)}, set()
     complete = len(profiles) == len({h["name"] for h in hints}) and (
         speaker_count is None or len(profiles) >= speaker_count
     )
@@ -223,12 +283,17 @@ def match(audio, rows, turns, hints, *, draft, report, notes, speaker_count=None
     for index, (i, span) in enumerate(targets.items()):
         if index and index % 12 == 0:
             report(f"Comparing marked voices · {index}/{len(targets)} lines")
-        voice = encode(*span)
-        name, reason = _identify(voice, profiles, complete) if voice is not None else (None, SHORT)
+        if not profiles:
+            name, reason = None, NO_PROFILE
+        else:
+            voice = encode(*span)
+            name, reason = _identify(voice, profiles, complete) if voice is not None else (None, SHORT)
         if name:
             matches[i] = name
         else:
             reasons[i] = reason
+    if original_mix and provisional is not None and len(references) >= 2:
+        provisional.update(_rank_uncertain(targets, reasons, references, turns, hints, encode, original_mix, report, notes))
     return matches, reasons, voice_marks
 
 

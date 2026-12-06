@@ -150,6 +150,53 @@ class VoiceReferenceTests(unittest.TestCase):
         self.assertEqual(set(reasons),{1})
         self.assertIn("offline",notes[0])
 
+    def test_dual_audio_ranks_only_flagged_solo_targets_inside_a_conflicted_turn(self):
+        hints = [mark("Kit",0,1), mark("Mara",2,3)]
+        rows = [(0,1,"Marked",None),(2,3,"Other mark",None),(4,5,"Uncertain",None),
+                (6,7,"Certain",None),(8,9,"Mixed",None),(10,10.3,"Short",None),
+                (12,13,"Unrelated turn",None)]
+        turns = [(0,11,0),(8,9,1),(12,13,2)]
+        def encode(a,b):
+            if a < 3:return unit(1,0) if a==0 else unit(0,1)
+            return unit(.95,1) if a in (4,12) else unit(1,0)
+        # One recording ties the two characters. In the other the second voice leads.
+        def original(a,b):
+            return unit(.15,1) if a==4 else encode(a,b)
+        provisional={}
+        with patch.object(vr,"_load_encoder",side_effect=[encode,original]) as encoders:
+            positive,reasons,marks=vr.match(None,rows,turns,hints,draft=True,report=lambda _:None,
+                notes=[],speaker_count=2,original_mix=lambda:None,provisional=provisional)
+        self.assertEqual(encoders.call_count,2)
+        self.assertEqual(provisional,{2:"Mara"})
+        self.assertEqual(reasons[2],vr.TIED)
+        self.assertEqual(reasons[4],vr.MIXED)
+        self.assertEqual(reasons[5],vr.SHORT)
+        self.assertEqual(positive,{3:"Kit"})
+        for count in (None,2):
+            with self.subTest(count=count):
+                cast,cues=prepare._assign_turns(rows,turns,13,True,hints=hints,word_speakers={},
+                    review_reasons=reasons,speaker_count=count,voice_matches=positive,voice_marks=marks,
+                    provisional=provisional)
+                names={r["id"]:r["name"] for r in cast};line=next(c for c in cues if c["text"]=="Uncertain")
+                self.assertEqual((names[line["role"]],line["review"]),("Mara",True))
+
+    def test_separate_detector_turns_do_not_decode_the_original_mix(self):
+        rows=[(0,1,"Mark A",None),(2,3,"Mark B",None),(4,5,"Maybe",None)]
+        def guide(a,b):return unit(1,0) if a==0 else unit(0,1) if a==2 else unit(1,1)
+        with patch.object(vr,"_load_encoder",return_value=guide):
+            guesses={}
+            matches,reasons,_=vr.match(None,rows,[(0,1,0),(2,5,1)],[mark("Kit",0,1),mark("Mara",2,3)],
+                draft=True,report=lambda _:None,notes=[],speaker_count=2,
+                original_mix=lambda:self.fail("a single local candidate needs no ranking"),provisional=guesses)
+        self.assertFalse(matches or guesses)
+        self.assertEqual(reasons,{2:vr.TIED})
+
+    def test_provisional_vote_requires_support_and_a_stable_ranking(self):
+        self.assertIsNone(vr._stable_rank({"Kit":(.6,.3),"Mara":(.3,.6)}))
+        self.assertIsNone(vr._stable_rank({"Kit":(.4,.6),"Mara":(.55,.40)}))
+        self.assertIsNone(vr._stable_rank({"Kit":(.1,.8),"Mara":(.08,.24)}))
+        self.assertEqual(vr._stable_rank({"Kit":(.48,.53),"Mara":(.49,.35)}),"Kit")
+
     def test_range_reads_reference_audio_outside_selection_and_returns_only_new_rows(self):
         marks = [mark("Kit", 1, 2), mark("Mara", 3, 4)]
         rows = [(10, 11, "Later", None), (3, 4, "Marked", None)]

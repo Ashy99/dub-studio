@@ -788,6 +788,7 @@ textarea {
 .timeline-scroll.panning, .timeline-scroll.panning *,
 .moving-cue, .moving-cue * { cursor: grabbing !important; }
 .trimming-cue, .trimming-cue * { cursor: ew-resize !important; }
+.copying-cue, .copying-cue * { cursor: copy !important; }
 .cue.cue-drag-source { opacity: .32; border-style: dashed; }
 .cue-drop-target .rail {
   background: color-mix(in srgb, var(--role) 9%, #111724);

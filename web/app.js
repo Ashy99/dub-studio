@@ -368,25 +368,41 @@ function gestureSelection(id, modifiers = {}) {
 function focusCue(id) {
   if (id) $("sequence").querySelector('[data-cue="' + CSS.escape(id) + '"]')?.focus({preventScroll: true});
 }
-function commitMove(ids, {role, delta = 0, slots, primary = selected}) {
+function canCopy(count) {
+  if (p.cues.length + count <= 2000) return true;
+  status("Copy would exceed the project limit of 2,000 clips.");
+  return false;
+}
+function commitMove(ids, {role, delta = 0, slots, primary = selected, copy = false}) {
   if (!p || recordingBusy || !p.roles.some(r => r.id === role)) return;
   const wanted = new Set(ids);
   const cues = p.cues.filter(c => wanted.has(c.id));
-  if (!cues.length) return;
+  if (!cues.length || (copy && !canCopy(cues.length))) return;
   const shift = round(clamp(delta, -Math.min(...cues.map(c => c.start)), p.duration - Math.max(...cues.map(c => c.end))));
-  if (!shift && cues.every(c => c.role === role) && !slots) return;
-  const placement = slots ?? timeline.dropSlots(cues, role, shift);
+  if (!shift && cues.every(c => c.role === role) && (copy || !slots)) return;
+  const placement = slots ?? timeline.dropSlots(cues, role, shift, copy);
   change(() => {
-    for (const cue of cues) {
-      cue.start = round(cue.start + shift);
-      cue.end = round(cue.end + shift);
+    const placed = [];
+    let focus = primary;
+    for (const source of cues) {
+      const cue = copy ? structuredClone(source) : source;
+      if (copy) {
+        cue.id = uid();
+        if (source.id === primary) focus = cue.id;
+        p.cues.push(cue);
+      }
+      cue.start = round(source.start + shift);
+      cue.end = round(source.end + shift);
       cue.role = role;
-      cue.timelineSlot = placement.get(cue.id);
+      cue.timelineSlot = placement.get(source.id);
+      placed.push(cue.id);
     }
-    setSelection(wanted, primary);
+    setSelection(placed, focus);
     view = "line";
   });
+  if (copy) status(cues.length === 1 ? "Copied one clip." : "Copied " + cues.length + " clips.");
   focusCue(selected);
+  return true;
 }
 function createRole(name) {
   return {
@@ -565,6 +581,7 @@ const timeline = new Timeline($("sequence"), {
   boxSelect,
   selectTrack,
   renameTrack,
+  canCopy,
   commitMove,
   seek,
   newRole,

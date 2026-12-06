@@ -1,11 +1,11 @@
 const byTime = (a, b) => a.start - b.start || a.id.localeCompare(b.id);
 const validSlot = slot => Number.isInteger(slot) && slot >= 0 && slot < 2000;
-const fits = (row, cue) => !row?.some(other =>
-  other.id !== cue.id && other.end > cue.start && other.start < cue.end);
+const fits = (row, cue, ignoredId) => !row?.some(other =>
+  other.id !== ignoredId && other.end > cue.start && other.start < cue.end);
 
-function chooseSlot(rows, cue, preferred) {
-  if (validSlot(preferred) && fits(rows[preferred], cue)) return preferred;
-  const free = rows.findIndex(row => fits(row, cue));
+function chooseSlot(rows, cue, preferred, ignoredId) {
+  if (validSlot(preferred) && fits(rows[preferred], cue, ignoredId)) return preferred;
+  const free = rows.findIndex(row => fits(row, cue, ignoredId));
   return free < 0 ? rows.length : free;
 }
 
@@ -53,10 +53,10 @@ export class OverlapLayout {
 
   dropSlot(cue, role, start, end) {
     return chooseSlot(this.roles.get(role) || [], { id: cue.id, start, end },
-      role === cue.role ? cue.timelineSlot : undefined);
+      role === cue.role ? cue.timelineSlot : undefined, cue.id);
   }
 
-  dropSlots(cues, role, delta) {
+  dropSlots(cues, role, delta, copy = false) {
     const ids = new Set(cues.map(c => c.id)), slots = new Map(), targets = new Map();
     const ordered = [...cues].sort(byTime);
     // A group dragged vertically can already contain residents of the target.
@@ -65,7 +65,7 @@ export class OverlapLayout {
     for (const cue of ordered) {
       const dest = role ?? cue.role;
       if (!targets.has(dest)) targets.set(dest,
-        (this.roles.get(dest) || []).map(row => row.filter(c => !ids.has(c.id))));
+        (this.roles.get(dest) || []).map(row => copy ? [...row] : row.filter(c => !ids.has(c.id))));
       const rows = targets.get(dest);
       const moved = { id: cue.id, start: Math.round((cue.start + delta) * 1000) / 1000,
         end: Math.round((cue.end + delta) * 1000) / 1000 };

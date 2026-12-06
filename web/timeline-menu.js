@@ -22,6 +22,7 @@ export function bindTimelineMenu(surface, choices) {
     menu.className = "timeline-menu";
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", "Timeline actions");
+    menu.addEventListener("contextmenu", e => e.preventDefault());
     function item(name, activate, role = "menuitem") {
       const button = document.createElement("button");
       button.type = "button";
