@@ -53,7 +53,10 @@ export function bindTimelineMenu(surface, choices) {
     add.insertAdjacentHTML("afterbegin", icon("plus"));
     menu.append(add);
     if (actions.deleteTrack) {
-      const remove = item("Delete voice track", actions.deleteTrack);
+      const remove = item("Delete voice track", () => {
+        actions.focus();
+        actions.deleteTrack();
+      });
       remove.insertAdjacentHTML("afterbegin", icon("trash"));
       menu.append(remove);
     }
