@@ -2,7 +2,7 @@
 
 Turn a YouTube clip into a playable Dub Night Live map on Windows.
 
-For a 2-minute video, the full process from pasting the link to playing the map takes about 15 minutes on average.
+For a 2-minute video, it takes about 15 minutes on average to go from a YouTube link to a playable map, including time to review the subtitles and make minor corrections.
 
 1. Download the [latest Windows ZIP](https://github.com/Ashy99/dub-studio/releases/latest/download/DubStudio-Windows-x64.zip), extract the whole folder, and open `DubStudio.exe`.
 2. Choose **Add clip** and paste a YouTube link. Studio transcribes the audio on your PC. Enter roughly how many people speak or sing, or leave **Number of speakers** on **Auto**.
