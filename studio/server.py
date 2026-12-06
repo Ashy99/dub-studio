@@ -24,7 +24,7 @@ from .analysis import transcription_mode
 from .project import (
     ROOT,
     APP,
-    apply_line_edits,
+    apply_line_review,
     apply_track_names,
     apply_voice_cast,
     library,
@@ -598,7 +598,7 @@ def review_action(route, data):
         if data.get("revision") != revision:
             raise ValueError("This project changed. Reopen the review to continue.")
         if lines:
-            changed = apply_line_edits(project, data.get("edits", {}))
+            changed = apply_line_review(project, data.get("edits", {}), data.get("trackNames", {}))
         elif "assignments" in data:
             changed = apply_voice_cast(project, data["assignments"])
         else:

@@ -101,7 +101,7 @@ def uncertain_lines(project):
     return sorted(lines, key=lambda c: (c["start"], c["end"]))
 
 
-def apply_line_edits(project, edits):
+def apply_line_review(project, edits, track_names):
     lines = {c["id"]: c for c in project["cues"] if c.get("review")}
     roles = {r["id"] for r in project["roles"]}
     if not isinstance(edits, dict) or not edits.keys() <= lines.keys():
@@ -115,7 +115,8 @@ def apply_line_edits(project, edits):
             raise ValueError("Choose a voice track from the current project.")
         if "review" in fields and type(fields["review"]) is not bool:
             raise ValueError("The line review flag must be true or false.")
-    changed = False
+    # Both sets of edits have to validate before mutating the draft.
+    changed = apply_track_names(project, track_names, unidentified_only=False)
     for key, fields in edits.items():
         line = lines[key]
         if any(line.get(field) != value for field, value in fields.items()):
@@ -128,32 +129,37 @@ def apply_line_edits(project, edits):
     return changed
 
 
-def apply_track_names(project, names):
-    eligible = {item["id"] for item in unnamed_tracks(project)}
-    if not isinstance(names, dict) or not names.keys() <= eligible:
+def cast_name_key(name):
+    return unicodedata.normalize("NFKC", " ".join(name.split())).casefold()
+
+
+def apply_track_names(project, names, *, unidentified_only=True):
+    roles = {item["id"]: item for item in project["roles"]}
+    if not isinstance(names, dict) or not names.keys() <= roles.keys():
+        raise ValueError("Choose a voice track from the current project.")
+    if unidentified_only and not names.keys() <= {item["id"] for item in unnamed_tracks(project)}:
         raise ValueError("Only unidentified tracks in this import can be named.")
     updates = {}
-    roles = {item["id"]: item for item in project["roles"]}
     for key, value in names.items():
-        if not isinstance(value, str) or len(value.strip()) > 80:
+        if not isinstance(value, str):
             raise ValueError("Enter a track name of up to 80 characters.")
-        value = value.strip()
+        value = value.strip() if unidentified_only else " ".join(value.split())
+        if len(value) > 80 or (not unidentified_only and not value):
+            raise ValueError("Enter a character name of 1 to 80 characters.")
         if value and value != roles[key]["name"]:
             updates[key] = value
-    final = [updates.get(key, item["name"]).casefold() for key, item in roles.items()]
-    if any(final.count(name.casefold()) > 1 for name in updates.values()):
+    name_key = str.casefold if unidentified_only else cast_name_key
+    final = [name_key(updates.get(key, item["name"])) for key, item in roles.items()]
+    if any(final.count(name_key(name)) > 1 for name in updates.values()):
         raise ValueError("Give each track a distinct character name.")
     for key, value in updates.items():
         roles[key]["name"] = value
-        roles[key].pop("detectedName")
+        roles[key].pop("detectedName", None)
     return bool(updates)
 
 
 def apply_voice_cast(project, assignments):
     """Combine identified speaker fragments, retaining all cues and their takes."""
-
-    def normalized(name):
-        return unicodedata.normalize("NFKC", " ".join(name.split())).casefold()
 
     roles = {r["id"]: r for r in project["roles"]}
     eligible = {r["id"] for r in unnamed_tracks(project)}
@@ -162,9 +168,9 @@ def apply_voice_cast(project, assignments):
     named = {key: r for key, r in roles.items() if r.get("detectedName") != r["name"]}
     by_name = {}
     for key, r in named.items():
-        by_name.setdefault(normalized(r["name"]), []).append(key)
+        by_name.setdefault(cast_name_key(r["name"]), []).append(key)
     kept_labels = {
-        normalized(r["name"])
+        cast_name_key(r["name"])
         for key, r in roles.items()
         if key not in assignments and key not in named
     }
@@ -188,7 +194,7 @@ def apply_voice_cast(project, assignments):
             name = " ".join(target["name"].split())
             if not 1 <= len(name) <= 80:
                 raise ValueError("Enter a character name of up to 80 characters.")
-            fold = normalized(name)
+            fold = cast_name_key(name)
             matches = by_name.get(fold, [])
             if len(matches) > 1:
                 raise ValueError(

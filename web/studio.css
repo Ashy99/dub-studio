@@ -1204,6 +1204,12 @@ dialog.marking-speakers { width: min(680px, 94vw); }
 #review-previous .ico { transform: rotate(180deg); }
 #review-time { font-variant-numeric: tabular-nums; }
 #review-reason { margin: 0; }
+.review-role-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+#review-track-scope { font-size: 12px; }
 input[type="range"] {
   cursor: pointer;
   height: 15px;

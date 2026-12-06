@@ -355,3 +355,66 @@ class NamingFlowTests(unittest.TestCase):
         self.assertEqual(updated["cues"][0], first)
         self.assertTrue(server.inventory()["jobs"][0]["nameTracks"])
         self.installed.assert_not_called()
+
+    def test_review_can_rename_tracks_without_confirming_or_changing_lines(self):
+        key = self.start(install=True, reviewUncertainLines=True)
+        before = load(key)
+        first, second, marker = before["roles"]
+        server.handle_api("confirm-uncertain-lines", {
+            "project": key, "revision": 0,
+            "trackNames": {first["id"]: second["name"], second["id"]: first["name"]},
+        }, {})
+        saved = load(key)
+        self.assertEqual(saved["roles"], [
+            {**first, "name": second["name"]},
+            {k: (first["name"] if k == "name" else v) for k, v in second.items() if k != "detectedName"},
+            marker,
+        ])
+        self.assertEqual(saved["cues"], before["cues"])
+        self.assertEqual(saved["revision"], 1)
+        self.assertTrue(server.inventory()["jobs"][0]["reviewLines"])
+        self.installed.assert_not_called()
+
+    def test_invalid_track_rename_or_line_edit_leaves_draft_and_job_untouched(self):
+        key = self.start(install=True, reviewUncertainLines=True)
+        before = load(key)
+        named, second, _ = before["roles"]
+        marker = before["cues"][-1]["id"]
+        submit = {"job": key, "revision": 0, "edits": {marker: {"text": "Can't be partially saved"}}}
+        for bad in (None, [], {"unknown": "New role"}, {second["id"]: " "}, {second["id"]: 77},
+                    {second["id"]: "x" * 81}, {second["id"]: "  ｒ2-Ｄ2  "},
+                    {named["id"]: "The Lead", second["id"]: " THE   LEAD "}):
+            with self.subTest(track_names=bad), self.assertRaises(ValueError):
+                server.handle_api("confirm-uncertain-lines", {**submit, "trackNames": bad}, {})
+        for invalid in ({"revision": 7}, {"edits": {marker: {"role": "unknown"}}}):
+            with self.assertRaises(ValueError):
+                server.handle_api("confirm-uncertain-lines",
+                                  {**submit, "trackNames": {second["id"]: "Narrator"}, **invalid}, {})
+        self.assertEqual(load(key), before)
+        self.assertTrue(server.pending[key]["reviewLines"])
+        self.installed.assert_not_called()
+
+    def test_corrected_line_and_global_rename_install_as_one_revision(self):
+        key = self.start(install=True, reviewUncertainLines=True)
+        project = load(key)
+        second = project["roles"][1]["id"]
+        line = project["cues"][-1]
+        take = "take-" + "e" * 32 + ".wav"
+        (project_dir(key) / take).touch()
+        line.update(takes=[{"file": take, "offset": .2}], active=take)
+        server.safe_save(project)
+        submit = {
+            "job": key, "revision": 1, "trackNames": {second: "  Skyler   White "},
+            "edits": {line["id"]: {"text": "Excuse me", "role": second, "review": False}},
+        }
+        server.handle_api("confirm-uncertain-lines", submit, {})
+        self.wait(key)
+        saved = load(key)
+        installed = self.installed.call_args.args[0]
+        self.assertEqual(saved["roles"], installed["roles"])
+        self.assertEqual(saved["cues"], installed["cues"])
+        self.assertEqual(saved["revision"], 2)
+        self.assertEqual(saved["roles"][1]["name"], "Skyler White")
+        self.assertEqual(saved["roles"][1]["id"], second)
+        self.assertEqual(saved["cues"][:-1], project["cues"][:-1])
+        self.assertEqual(saved["cues"][-1], {**line, "text": "Excuse me", "role": second, "review": False})

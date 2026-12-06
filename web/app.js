@@ -1654,11 +1654,12 @@ async function reviewUncertainLines(job, fromEditor = false) {
 
   showLineReview(review, {
     modal, handle, play: playTrackPreview, stop: stopTrackPreview,
-    submit: async edits => {
-      if (review.pendingReview || Object.keys(edits).length) {
-        await api("confirm-uncertain-lines", { ...target, revision: review.revision, edits });
+    submit: async (edits, trackNames) => {
+      const changed = Object.keys(edits).length || Object.keys(trackNames).length;
+      if (review.pendingReview || changed) {
+        await api("confirm-uncertain-lines", { ...target, revision: review.revision, edits, trackNames });
       }
-      if (p?.id === review.project && Object.keys(edits).length) {
+      if (p?.id === review.project && changed) {
         const current = p;
         const latest = await api("project?id=" + encodeURIComponent(current.id));
         if (p === current && pending === persisted) {
