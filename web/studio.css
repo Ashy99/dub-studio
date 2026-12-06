@@ -555,13 +555,15 @@ textarea {
   isolation: isolate;
   position: relative;
   min-width: 100%;
+  --pan-room: 0px;
 }
 .lane {
   height: 43px;
   display: grid;
-  grid-template-columns: var(--track) minmax(0, 1fr);
+  grid-template-columns: var(--track) var(--pan-room) minmax(0, 1fr) var(--pan-room);
   border-bottom: 1px solid var(--line);
 }
+.lane > .rail { grid-column: 3; box-shadow: inset 1px 0 var(--line), inset -1px 0 var(--line); }
 .lane.ruler {
   height: 26px;
   position: sticky;
@@ -589,7 +591,7 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.track-head > .ico {
+.track-controls > .ico {
   width: 14px;
   color: var(--role, var(--muted));
 }
@@ -662,59 +664,57 @@ textarea {
   touch-action: pan-x pan-y;
   overflow: hidden;
 }
-.lane.character-lane {
-  height: 61px;
+.lane.character-lane, .lane.media {
+  height: var(--lane-height);
   grid-template-rows: minmax(0, 1fr);
 }
-.character-lane .rail {
-  overflow: hidden auto;
-  scrollbar-width: none;
-}
-.character-lane .rail::-webkit-scrollbar {
-  display: none;
-}
-.slot-depth {
-  width: 0;
-  pointer-events: none;
+.lane.character-lane .rail, .lane.media .rail {
+  overflow: clip;
 }
 .character-lane .cue {
-  height: 26px;
+  top: calc(3px + var(--slot) * var(--row-step));
+  height: calc(var(--row-step) - 3px);
   min-height: 0;
 }
-.track-head:has(.slot-nav) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-content: center;
-  gap: 2px 4px;
+.track-head:has(.track-resizer) {
+  display: block;
+  overflow: clip;
 }
-.slot-nav {
-  grid-column: 1 / -1;
-  margin-left: 16px;
+.track-controls {
+  position: sticky;
+  top: 27px;
   display: flex;
   align-items: center;
-  gap: 3px;
-  color: var(--muted);
-  font: 10px Consolas, monospace;
+  gap: 5px;
+  height: 30px;
+  margin-top: clamp(0px, calc((var(--lane-height) - 34px) / 2), 12px);
 }
-.slot-nav button {
-  min-height: 0;
-  width: 20px;
-  height: 18px;
-  padding: 0;
-  color: var(--ink);
-  background: transparent;
-  border-color: transparent;
+.track-resizer {
+  position: absolute;
+  inset: auto 0 0;
+  height: 8px;
+  z-index: 2;
+  cursor: ns-resize;
+  touch-action: none;
 }
-.slot-nav button:hover:enabled {
-  background: var(--surface2);
+.track-resizer::after {
+  content: "";
+  display: block;
+  width: 24px;
+  height: 2px;
+  margin: 4px auto 0;
+  border-radius: 1px;
+  background: #64718a;
 }
-.slot-nav button .ico {
-  width: 12px;
-  height: 12px;
-  transform: rotate(90deg);
+.track-resizer:is(:hover,:focus-visible,.active) {
+  outline: 0;
+  background: #354158;
 }
-.slot-nav button:first-child .ico {
-  transform: rotate(-90deg);
+.track-resizer:is(:hover,:focus-visible,.active)::after {
+  background: var(--focus);
+}
+.sequence.resizing-track, .sequence.resizing-track * {
+  cursor: ns-resize !important;
 }
 .rail svg.wave {
   position: absolute;
@@ -805,7 +805,7 @@ textarea {
   background: color-mix(in srgb, var(--role) 16%, transparent);
   pointer-events: none;
 }
-.cue-drop-marker.offscreen-slot { border: 0; background: var(--role); }
+.cue-drop-marker.new-overlap-row { border: 0; background: var(--role); }
 .cue.cue-lift {
   position: fixed;
   z-index: 30;
@@ -869,7 +869,7 @@ textarea {
 }
 .pin {
   position: absolute;
-  z-index: 5;
+  z-index: 3;
   top: 0;
   bottom: 0;
   width: 1px;

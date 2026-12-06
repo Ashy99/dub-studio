@@ -1,7 +1,3 @@
-// Two rows fit in a character lane; additional rows scroll inside that lane.
-export const SLOT_STEP = 28;
-export const slotTop = slot => 4 + slot * SLOT_STEP;
-
 const byTime = (a, b) => a.start - b.start || a.id.localeCompare(b.id);
 const validSlot = slot => Number.isInteger(slot) && slot >= 0 && slot < 2000;
 const fits = (row, cue) => !row?.some(other =>

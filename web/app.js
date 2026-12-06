@@ -98,6 +98,7 @@ async function api(path, data, raw = false) {
       ? {}
       : {
           method: "POST",
+          keepalive: path === "track-height",
           headers: {
             "Content-Type": raw
               ? data.type || "application/octet-stream"
@@ -553,6 +554,7 @@ const timeline = new Timeline($("sequence"), {
   get tool() { return editTool; },
   get range() { return editRange; },
   setRange: setEditRange,
+  saveTrackHeight: (project, track, height) => api("track-height", {project, track, height}).catch(alertError),
   razor: (id, time) => splitAt(p.cues.filter(c => c.id === id), time),
   openContextMenu: event => openTimelineMenu(event),
   audio,
@@ -1203,6 +1205,7 @@ async function openProject(id, focusFlag = false) {
         throw e;
       lineRecovery.clear(p);
     }
+    await timeline.heightWrites;
     const stored = lineRecovery.stored(id);
     if (stored) await api("recover-line-edits", stored);
     const next = await api("project?id=" + encodeURIComponent(id));
@@ -1220,14 +1223,19 @@ async function openProject(id, focusFlag = false) {
     view = "line";
     const flag = (focusFlag || p.importReview?.step === "lines") && flaggedLines(p)[0];
     selectOnly((flag || [...p.cues].sort((a, b) => a.start - b.start)[0])?.id);
-    timeline.zoom = 1;
-    $("zoom").value = "1";
+    const zoom = $("zoom");
+    zoom.value = String(clamp(p.duration / 30, 1.5, Number(zoom.max)));
+    timeline.zoom = zoom.valueAsNumber;
     audio.setProject(p, (file) => media(id, file));
     $("save-status").textContent = "Saved locally";
     localStorage.setItem("dubstudio.last", id);
     closeModal();
     render();
-    if (flag) seek(flag.start);
+    $("timeline-scroll").scrollTo(timeline.panRoom, 0);
+    if (flag) {
+      seek(flag.start);
+      revealCue(flag);
+    }
     status(p.notes?.[0] || "Ready to rehearse.");
   } finally {
     loading = false;
@@ -2114,6 +2122,9 @@ function inspectFlag(cue) {
   view = "line";
   seek(cue.start);
   render();
+  revealCue(cue);
+}
+function revealCue(cue) {
   timeline.revealSlot(cue.role, cue.timelineSlot);
   const scroller = $("timeline-scroll");
   const el = $("sequence").querySelector('[data-cue="' + CSS.escape(cue.id) + '"]');

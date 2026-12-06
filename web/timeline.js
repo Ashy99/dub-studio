@@ -1,5 +1,6 @@
 import { icon } from "./icons.js";
-import { OverlapLayout, SLOT_STEP, slotTop } from "./overlap.js";
+import { OverlapLayout } from "./overlap.js";
+import { bindTrackHeights, heightHandle, sizeTrack } from "./track-heights.js";
 export const colors = [
   "#c2acff",
   "#86d2c7",
@@ -30,28 +31,15 @@ export const timeLabel = (sec, precise = true) => {
 export const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 export const round = (n) => Math.round(n * 1000) / 1000;
 const trackTitle = name => name + " · Click the name to rename or the swatch to select";
-const overlapLabel = (step, name) => "Show " + (step < 0 ? "earlier" : "later") + " overlap rows for " + name;
 
-function startPan(scroller, target) {
-  const stack = target.closest(".character-lane")?.querySelector(".rail[data-role]");
-  const ruler = scroller.querySelector(".ruler"), page = document.scrollingElement;
+function startPan(scroller) {
+  const page = document.scrollingElement;
   const left = scroller.scrollLeft, top = scroller.scrollTop;
-  const stackTop = stack?.scrollTop || 0, pageTop = page.scrollTop;
+  const pageTop = page.scrollTop;
   return (dx, dy) => {
     scroller.scrollTo(left - dx, top - dy);
-    let remaining = top - dy - scroller.scrollTop;
-    if (stack && stack.scrollHeight > stack.clientHeight) {
-      const bounds = stack.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
-      // A grabbed lane can move behind the sticky ruler while dragging.
-      const visible = bounds.bottom > Math.max(0, ruler.getBoundingClientRect().bottom, viewport.top) &&
-        bounds.top < Math.min(innerHeight, viewport.top + scroller.clientHeight);
-      if (visible) {
-        stack.scrollTop = stackTop + remaining;
-        remaining -= stack.scrollTop - stackTop;
-      }
-    }
-    // At Fit, all tracks can fit their container while the editor still extends below the window.
-    page.scrollTop = pageTop + remaining;
+    // When the whole track list fits, the page can still extend below the window.
+    page.scrollTop = pageTop + top - dy - scroller.scrollTop;
   };
 }
 
@@ -111,8 +99,6 @@ class CueMarquee {
       right: Math.min(document.documentElement.clientWidth, frame.left + this.scroller.clientLeft + this.scroller.clientWidth),
       bottom: Math.min(document.documentElement.clientHeight, frame.top + this.scroller.clientTop + this.scroller.clientHeight),
     };
-    // A stacked line may occupy the same screen coordinates as a different lane
-    // while its own rail has scrolled it out of view.
     this.candidates = [];
     for (const rail of this.root.querySelectorAll(".rail[data-role]")) {
       const lane = rail.getBoundingClientRect();
@@ -164,6 +150,8 @@ export class Timeline {
     this.zoom = 1;
     this.overlaps = new OverlapLayout();
     this.rails = new Map();
+    this.displayRows = new Map();
+    bindTrackHeights(this);
     this.bind();
   }
   dropSlot(cue, role, start, end) {
@@ -174,11 +162,13 @@ export class Timeline {
   }
   revealSlot(role, slot) {
     const rail = this.rails.get(role);
-    if (!rail) return;
-    const top = slot * SLOT_STEP;
-    if (top < rail.scrollTop) rail.scrollTop = top;
-    else if (top + SLOT_STEP > rail.scrollTop + rail.clientHeight)
-      rail.scrollTop = top - SLOT_STEP;
+    const cue = rail?.querySelector('[data-slot="' + Number(slot) + '"]');
+    if (!cue) return;
+    const scroller = this.root.parentElement, rect = cue.getBoundingClientRect();
+    const top = this.root.querySelector(".ruler").getBoundingClientRect().bottom + 3;
+    const bottom = scroller.getBoundingClientRect().top + scroller.clientHeight - 3;
+    if (rect.top < top || rect.height > bottom - top) scroller.scrollTop += rect.top - top;
+    else if (rect.bottom > bottom) scroller.scrollTop += rect.bottom - bottom;
   }
   updateTrackName(id, previousName, name) {
     const rail = this.rails.get(id);
@@ -191,10 +181,7 @@ export class Timeline {
     rail.setAttribute("aria-label", name);
     for (const control of head.querySelectorAll("[data-mix]"))
       control.title = (control.dataset.mix === "mute" ? "Mute " : "Solo ") + name;
-    for (const control of head.querySelectorAll("[data-slot-step]")) {
-      control.title = overlapLabel(Number(control.dataset.slotStep), name);
-      control.setAttribute("aria-label", control.title);
-    }
+    head.querySelector("[data-resize-track]").setAttribute("aria-label", "Resize " + name + " track");
     // Leave every cue element in place so a pointerdown arriving on blur keeps its target.
     const prefix = previousName + " · ";
     for (const cue of rail.querySelectorAll("[data-cue]"))
@@ -205,10 +192,18 @@ export class Timeline {
     return clamp((e.clientX - b.left) / b.width, 0, 1);
   }
   sizeRails() {
-    const viewport = this.root.parentElement.clientWidth;
+    const scroller = this.root.parentElement, viewport = scroller.clientWidth;
     const track = parseFloat(getComputedStyle(this.root).getPropertyValue("--track")) || 157;
-    const width = Math.max(1, (viewport - track) * this.zoom);
-    this.root.style.width = width + track + "px";
+    const visibleWidth = Math.max(1, viewport - track);
+    const width = visibleWidth * this.zoom;
+    // Keep the time scale on the media rail. Empty workspace on either side
+    // lets the hand tool move even when the whole clip fits the window.
+    const room = Math.min(320, Math.round(visibleWidth / 3));
+    const left = scroller.scrollLeft;
+    this.root.style.setProperty("--pan-room", room + "px");
+    this.root.style.width = width + track + 2 * room + "px";
+    if (this.panRoom != null && this.panRoom !== room) scroller.scrollLeft = left + room - this.panRoom;
+    this.panRoom = room;
     return [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60].find(
       step => this.host.project.duration / step <= width / 90,
     ) || 60;
@@ -217,6 +212,7 @@ export class Timeline {
     if (!this.host.project) return;
     const gap = this.sizeRails();
     if (gap !== this.tickGap && !this.root.parentElement.classList.contains("panning") &&
+        !this.root.classList.contains("resizing-track") &&
         !this.root.querySelector("#timeline-track-name")) this.render();
     else this.updatePin();
   }
@@ -231,7 +227,9 @@ export class Timeline {
       const rail = this.root.querySelector(".ruler .rail");
       const before = rail.getBoundingClientRect();
       // The left column stays pinned above the moving rails.
-      const anchor = x == null ? null : Math.max(x, rail.previousElementSibling.getBoundingClientRect().right);
+      const anchor = x == null ? null : clamp(
+        Math.max(x, rail.previousElementSibling.getBoundingClientRect().right), before.left, before.right,
+      );
       const fraction = anchor == null ? 0 : clamp((anchor - before.left) / before.width, 0, 1);
       this.zoom = next;
       if (this.sizeRails() !== this.tickGap) this.render();
@@ -254,7 +252,10 @@ export class Timeline {
       event.preventDefault();
       fromControl(slider.valueAsNumber + steps[event.key]);
     });
-    fit.onclick = () => fromControl(slider.min);
+    fit.onclick = () => {
+      fromControl(slider.min);
+      if (this.host.project) scroller.scrollLeft = this.panRoom;
+    };
     scroller.addEventListener("wheel", event => {
       if (!event.ctrlKey || !this.host.project) return;
       event.preventDefault();
@@ -280,6 +281,7 @@ export class Timeline {
     // Relaying blur before DOM replacement lets the editor save even when wheel zoom redraws the ruler.
     if (editingTrack) active.blur();
     const p = this.host.project;
+    this.displayRows.clear();
     if (!p) {
       this.rails.clear();
       this.root.innerHTML =
@@ -295,11 +297,9 @@ export class Timeline {
       labels +=
         '<span class="tick" ' + l + ">" + timeLabel(s, gap < 1) + "</span>";
     }
-    const scroll = new Map();
     const focusedTrack = this.overlaps.projectId === p.id
       ? editingTrack || (this.root.contains(active) && active.dataset.trackSelect) : null;
-    if (this.overlaps.projectId === p.id)
-      for (const [role, rail] of this.rails) scroll.set(role, rail.scrollTop);
+    const focusedHandle = this.overlaps.projectId === p.id && this.root.contains(active) && active.dataset.resizeTrack;
     this.overlaps.update(p);
     const lane = (name, body, head, kind = "") =>
       '<div class="lane ' +
@@ -318,7 +318,7 @@ export class Timeline {
       lane(
         name,
         grid + wave(peaks, color),
-        icon("audio") +
+        '<div class="track-controls">' + icon("audio") +
           '<span class="name">' +
           name +
           '</span><button class="mini ' +
@@ -329,7 +329,7 @@ export class Timeline {
           name +
           '" aria-pressed="' +
           (p[key] === 0) +
-          '">M</button>',
+          '">M</button></div>' + heightHandle("stem:" + key, esc(name)),
         "media",
       );
     if (p.separated)
@@ -341,9 +341,11 @@ export class Timeline {
       "#78b2ac",
     );
     p.roles.forEach((r, ri) => {
-      const color = colors[ri % colors.length],
-        cues = p.cues.filter((c) => c.role === r.id),
-        levels = this.overlaps.levels(r.id);
+      const color = colors[ri % colors.length], cues = p.cues.filter(c => c.role === r.id);
+      // Keep stable saved slot numbers while omitting rows emptied by past edits.
+      const slots = [...new Set(cues.map(c => c.timelineSlot))].sort((a, b) => a - b);
+      const rows = new Map(slots.map((slot, i) => [slot, i]));
+      this.displayRows.set(r.id, rows);
       const blocks = cues.map((c) => {
         const take = c.takes.find((t) => t.file === c.active),
           a = (100 * c.start) / p.duration,
@@ -361,9 +363,8 @@ export class Timeline {
           a +
           "%;width:" +
           b +
-          "%;top:" +
-          slotTop(c.timelineSlot) +
-          'px" title="' +
+          "%;--slot:" + rows.get(c.timelineSlot) +
+          '" title="' +
           esc(
             r.name +
               " · " +
@@ -397,24 +398,19 @@ export class Timeline {
         label[0] +
         "</button>";
       const trackSelected = this.host.selectedTrackIds.has(r.id);
-      const overlapButton = step => {
-        const label = esc(overlapLabel(step, r.name));
-        return '<button data-slot-step="' + step + '" title="' + label + '" aria-label="' + label + '">' + icon("arrow") + '</button>';
-      };
       html +=
-        '<div class="lane character-lane' + (trackSelected ? " track-selected" : "") + '" style="--role:' +
+        '<div class="lane character-lane' + (trackSelected ? " track-selected" : "") + '" data-rows="' + Math.max(1, rows.size) + '" style="--role:' +
         color +
-        '"><div class="track-head" role="group" aria-label="' + esc(r.name) + ' track controls"><button type="button" class="track-select" data-track-select="' +
+        '"><div class="track-head" role="group" aria-label="' + esc(r.name) + ' track controls"><div class="track-controls"><button type="button" class="track-select" data-track-select="' +
         esc(r.id) + '" aria-pressed="' + trackSelected + '" aria-label="Select ' + esc(r.name) +
         ' track" title="' + esc(trackTitle(r.name)) + '"><i class="swatch"></i><span class="name">' +
         esc(r.name) + "</span></button>" +
         attribute("mute", "Mute") +
-        attribute("solo", "Solo") +
-        (levels > 2 ? '<div class="slot-nav">' + overlapButton(-1) + '<span></span>' + overlapButton(1) + '</div>' : "") +
+        attribute("solo", "Solo") + "</div>" +
+        heightHandle(esc("role:" + r.id), esc(r.name)) +
         '</div><div class="rail" data-role="' +
         esc(r.id) +
-        '" aria-label="' + esc(r.name) + '"><div aria-hidden="true" class="slot-depth" style="height:' +
-        (Math.max(2, levels) * SLOT_STEP + 4) + 'px"></div>' +
+        '" aria-label="' + esc(r.name) + '">' +
         grid +
         blocks.join("") +
         "</div></div>";
@@ -425,30 +421,14 @@ export class Timeline {
       icon("plus") +
       'Character track</button><div class="pin"></div>';
     this.rails.clear();
-    for (const rail of this.root.querySelectorAll(".rail[data-role]")) {
-      const role = rail.dataset.role;
-      this.rails.set(role, rail);
-      rail.scrollTop = scroll.get(role) || 0;
-      const nav = rail.parentElement.querySelector(".slot-nav");
-      if (!nav) continue;
-      const [up, down] = nav.querySelectorAll("button");
-      const count = nav.querySelector("span"), levels = this.overlaps.levels(role);
-      const sync = () => {
-        const first = Math.round(rail.scrollTop / SLOT_STEP) + 1;
-        count.textContent = first + "–" + (first + 1) + "/" + levels;
-        up.disabled = rail.scrollTop < 1;
-        down.disabled = rail.scrollTop >= rail.scrollHeight - rail.clientHeight - 1;
-      };
-      nav.onclick = e => {
-        const button = e.target.closest("[data-slot-step]");
-        if (button) rail.scrollTop = (Math.round(rail.scrollTop / SLOT_STEP) + Number(button.dataset.slotStep)) * SLOT_STEP;
-      };
-      rail.onscroll = sync;
-      sync();
-    }
+    for (const rail of this.root.querySelectorAll(".rail[data-role]")) this.rails.set(rail.dataset.role, rail);
+    for (const handle of this.root.querySelectorAll("[data-resize-track]"))
+      sizeTrack(handle.closest(".lane"), p.trackHeights?.[handle.dataset.resizeTrack]);
     this.updatePin();
     if (focusedTrack)
       this.root.querySelector(`[data-track-select="${CSS.escape(focusedTrack)}"]`)?.focus({preventScroll: true});
+    else if (focusedHandle)
+      this.root.querySelector(`[data-resize-track="${CSS.escape(focusedHandle)}"]`)?.focus({preventScroll: true});
   }
   updatePin() {
     const rail = this.root.querySelector(".rail"),
@@ -526,7 +506,7 @@ export class Timeline {
       const mix = e.target.closest("[data-mix]"),
         stem = e.target.closest("[data-stem]"),
         track = e.target.closest("[data-track-select]") ||
-          (e.target.matches(".character-lane .track-head") && e.target.querySelector("[data-track-select]"));
+          (e.target.matches(".character-lane .track-head, .character-lane .track-controls") && e.target.querySelector("[data-track-select]"));
       if (mix)
         this.host.change((p) => {
           const r = p.roles.find((r) => r.id === mix.dataset.id);
@@ -587,7 +567,7 @@ export class Timeline {
 
   surfaceGesture(down, rail, project, pan) {
     const root = this.root, scroller = root.parentElement, pointer = down.pointerId;
-    const panBy = pan && startPan(scroller, down.target);
+    const panBy = pan && startPan(scroller);
     const origin = root.getBoundingClientRect();
     const start = {x: down.clientX - origin.left, y: down.clientY - origin.top};
     const events = new AbortController(), listen = {signal: events.signal};
@@ -738,24 +718,27 @@ export class Timeline {
         const roleId = target.dataset.role;
         slots = edge ? new Map([[cue.id, this.dropSlot(cue, roleId, nextStart, nextEnd)]])
                      : this.dropSlots(group, roleId, delta);
-        const first = target.scrollTop, bottom = first + target.clientHeight;
-        let hiddenRow = false;
+        let rows = this.displayRows.get(roleId);
+        let rowStep = parseFloat(target.parentElement.style.getPropertyValue("--row-step"));
+        if (!rows.size) {
+          const incoming = [...new Set(slots.values())].sort((a, b) => a - b);
+          rows = new Map(incoming.map((slot, i) => [slot, i]));
+          rowStep /= rows.size;
+        }
+        let addsRow = false;
         group.forEach((member, i) => {
-          const slot = slots.get(member.id), top = slotTop(slot);
-          const outside = top < first || top + box.height > bottom + 1;
+          const slot = slots.get(member.id);
+          let row = rows.get(slot);
+          const newRow = rows.size > 0 && row === undefined;
+          if (row === undefined) row = [...rows.keys()].filter(s => s < slot).length;
           const left = pct(edge ? nextStart : member.start + delta);
           const width = pct(edge ? nextEnd - nextStart : member.end - member.start);
-          // A mark at the visible edge locates the interval of a folded-away row.
-          const markerTop = outside ? clamp(top, first, bottom - 4) : top;
-          Object.assign(markers[i].style, { left, width, top: markerTop + "px", height: (outside ? 4 : box.height) + "px" });
-          markers[i].classList.toggle("offscreen-slot", outside);
-          if (outside) hiddenRow = true;
+          const top = newRow ? clamp(1 + row * rowStep, 0, target.clientHeight - 4) : 3 + row * rowStep;
+          Object.assign(markers[i].style, { left, width, top: top + "px", height: (newRow ? 4 : Math.max(1, rowStep - 3)) + "px" });
+          markers[i].classList.toggle("new-overlap-row", newRow);
+          if (newRow) addsRow = true;
         });
-        let rowHint = "";
-        if (hiddenRow) {
-          const low = Math.min(...slots.values()) + 1, high = Math.max(...slots.values()) + 1;
-          rowHint = low === high ? " · Row " + low : " · Rows " + low + "–" + high;
-        }
+        const rowHint = addsRow ? " · New overlap row" : "";
         const roleName = project.roles.find(r => r.id === roleId).name;
         caption = (group.length > 1 ? group.length + " clips · " : "") + roleName + rowHint + " · " + timeLabel(edge === "right" ? nextEnd : nextStart);
       }

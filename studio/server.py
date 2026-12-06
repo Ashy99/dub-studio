@@ -806,7 +806,49 @@ def generate_range_captions(data):
     return result
 
 
+def track_heights_path(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+        raise ValueError("Invalid project ID.")
+    return APP / "timeline-views" / (key + ".json")
+
+
+def read_track_heights(path):
+    try:
+        data = json.loads(path.read_bytes())
+        return {k: v for k, v in data.items() if type(v) is int and 32 <= v <= 65535}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def update_track_height(data):
+    path = track_heights_path(data["project"])
+    track, height = data.get("track"), data["height"]
+    if not isinstance(track, str) or not re.fullmatch(r"(stem:(guide|backing)|role:.{1,128})", track):
+        raise ValueError("Invalid timeline track.")
+    if height is not None and (type(height) is not int or not 32 <= height <= 65535):
+        raise ValueError("Invalid track height.")
+    with lock:
+        heights = read_track_heights(path)
+        if height is None:
+            heights.pop(track, None)
+        else:
+            heights[track] = height
+        if heights:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix("." + uid() + ".tmp")
+            try:
+                temp.write_text(json.dumps(heights), encoding="utf8")
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+        else:
+            path.unlink(missing_ok=True)
+    return {"ok": True}
+
+
 def handle_api(route, data, query):
+    if route == "track-height":
+        return update_track_height(data)
     if route == "generate-range-captions":
         return generate_range_captions(data)
     if route in ("range-caption-preview", "dismiss-range-captions"):
@@ -1022,7 +1064,10 @@ class Handler(BaseHTTPRequestHandler):
             if preview:
                 return self.stream(speaker_preview.video(preview[1]), True)
             if route == "api/project":
-                return self.reply(load(query["id"][0]))
+                key = query["id"][0]
+                project = load(key)
+                project["trackHeights"] = read_track_heights(track_heights_path(key))
+                return self.reply(project)
             if route.startswith("media/"):
                 _, key, name = route.split("/")
                 if not re.fullmatch(
