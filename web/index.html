@@ -111,10 +111,13 @@
         <div class="sequence-bar">
           <h2>Timeline</h2>
           <div class="tools">
+            <button id="trim-project" title="Trim the project to a shorter copy" disabled>Trim</button>
             <button id="new-line" title="Add a line at playhead">
               <i data-icon="plus"></i>Line</button
-            ><button id="split" title="Split selected line at playhead (S)">
-              <i data-icon="split"></i>Split</button
+            ><button id="split" title="Razor (C) · click a voice clip to cut it. V returns to selection." aria-label="Razor tool (C)" aria-pressed="false">
+              <i data-icon="split"></i>Razor</button
+            ><button id="range-tool" title="Drag a time range, or set In (I) and Out (O) at the playhead" aria-pressed="false">Range</button
+            ><button id="caption-range" title="Generate captions inside the marked range" hidden><i data-icon="captions"></i>Caption range</button
             ><button
               id="undo"
               class="icon"

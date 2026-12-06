@@ -83,7 +83,7 @@ def used_tracks(pool, lines):
     return tracks
 
 
-def assign(rows, turns, count, draft, hints, word_speakers, review_reasons):
+def assign(rows, turns, count, draft, hints, word_speakers, review_reasons, *, voice_matches=None, voice_marks=None):
     # A stereo row was decoded on an isolated channel tied to an actual cluster.
     stereo = bool(
         draft
@@ -131,10 +131,13 @@ def assign(rows, turns, count, draft, hints, word_speakers, review_reasons):
         who: pool[next(iter(v))]["name"] for who, v in voters.items() if len(v) == 1
     }
     sampled, marked, ambiguous = (
-        speaker_hints.match_hints(rows, turns, hints, authored_clusters, draft=draft, stereo=stereo)
+        speaker_hints.match_hints(rows, turns, hints, authored_clusters, draft=draft, stereo=stereo, voice_marks=voice_marks)
         if hints
         else ({}, {}, set())
     )
+    if voice_matches and not stereo:
+        marked.update(voice_matches)
+        ambiguous.difference_update(voice_matches)
     direct = {**{i: slots[cast_name_key(name)] for i, name in marked.items()}, **authored}
     for who, name in sampled.items():
         voters[who].add(slots[cast_name_key(name)])

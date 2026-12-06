@@ -1,5 +1,6 @@
 import { clamp, colors, esc, round } from "./timeline.js";
 import { cropTime, timeInput } from "./crop.js";
+import { icon } from "./icons.js";
 
 const coordNames = ["Left", "Top", "Width", "Height"];
 const nameKey = name => name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
@@ -11,7 +12,7 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
   panel.innerHTML = `
     <p id="marker-status" class="hint" role="status">Preparing the selected video on this PC…</p>
     <div id="marker-editor" hidden>
-      <p class="hint marker-instructions">Pause on a speaking character, draw a box around them, then set the times you can hear their voice.</p>
+      <p class="hint marker-instructions">Box the character and mark 1–4 seconds when they speak alone. Choose a second line for the same character to help Studio recognize their voice later.</p>
       <div class="marker-stage">
         <video id="marker-video" playsinline preload="auto" aria-label="Selected clip"></video>
         <div id="marker-overlay" aria-label="Draw a speaker box on the video"></div>
@@ -34,7 +35,7 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
         <div class="marker-edit-actions"><button type="submit" id="marker-save">Save example</button><button type="button" id="marker-reset" class="subtle" hidden>Discard changes</button></div>
       </form>
     </div>
-    <div id="marker-samples" hidden><h3>Saved examples</h3><div id="marker-list"></div></div>
+    <div id="marker-samples" hidden><h3>Saved voice examples</h3><div id="marker-list"></div></div>
     <p class="help-error" id="marker-error" role="alert" hidden></p>
     <div class="dialog-actions marker-actions">
       <button type="button" class="subtle" id="marker-back">Back</button>
@@ -53,12 +54,16 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
   const names = [...new Set(examples.map(item => item.name))];
   let editing = -1, box = null, dirty = false, timesSet = false, duration = 0;
   let preview = null, ready = false, closed = false, submitting = false, timer = 0;
+  let audition = null, auditionTimer = 0;
 
   const showError = msg => { get("error").textContent = msg; get("error").hidden = !msg; };
   const castName = () => character.value || nameInput.value.trim().replace(/\s+/g, " ");
   const color = name => colors[(names.indexOf(name) < 0 ? names.length : names.indexOf(name)) % colors.length];
   const fillCast = (value = "") => {
-    character.replaceChildren(...names.map(name => new Option(name, name)), new Option("New character…", ""));
+    character.replaceChildren(...names.map(name => {
+      const count = examples.filter(item => item.name === name).length;
+      return new Option(name + " · " + count + (count === 1 ? " example" : " examples"), name);
+    }), new Option("New character…", ""));
     character.value = value;
     get("name-field").hidden = !!character.value;
   };
@@ -100,9 +105,20 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
   function listExamples() {
     get("samples").hidden = !examples.length;
     get("list").innerHTML = examples.map((item,i) =>
-      `<div class="marker-item"><span class="marker-item-name" style="--mark-color:${color(item.name)}">${esc(item.name)}</span><span class="marker-range">${cropTime(item.start)} – ${cropTime(item.end)}</span><button type="button" data-edit-example="${i}" aria-label="Edit example ${i+1} for ${esc(item.name)}">Edit</button><button type="button" class="subtle" data-delete-example="${i}" aria-label="Delete example ${i+1} for ${esc(item.name)}">Delete</button></div>`
+      `<div class="marker-item"><span class="marker-item-name" style="--mark-color:${color(item.name)}">${esc(item.name)}</span><button type="button" class="subtle marker-range" data-listen-example="${i}" aria-label="Listen to example ${i+1} for ${esc(item.name)}" aria-pressed="false"><span>${icon("play")}</span>${cropTime(item.start)} – ${cropTime(item.end)}</button><button type="button" data-edit-example="${i}" aria-label="Edit example ${i+1} for ${esc(item.name)}">Edit</button><button type="button" class="subtle" data-delete-example="${i}" aria-label="Delete example ${i+1} for ${esc(item.name)}">Delete</button></div>`
     ).join("");
+    showAudition();
     refreshActions();
+  }
+  function showAudition() {
+    for (const button of panel.querySelectorAll("[data-listen-example]")) {
+      const playing = audition === examples[+button.dataset.listenExample] && !video.paused;
+      const state = String(playing);
+      if (button.getAttribute("aria-pressed") !== state) {
+        button.setAttribute("aria-pressed", state);
+        button.firstElementChild.innerHTML = icon(playing ? "pause" : "play");
+      }
+    }
   }
   function defaultTimes() {
     const start = Math.min(round(video.currentTime), Math.max(0, round(duration - 0.1)));
@@ -174,6 +190,9 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
     }
     if (editing < 0 && examples.length >= 64) { showError("This clip has 64 examples. Edit or remove an existing one."); return; }
     name = names.find(n => nameKey(n) === nameKey(name)) || name;
+    if (examples.some((e, i) => i !== editing && e.name === name && e.start === start && e.end === end)) {
+      showError("This character already has that example. Mark a different line to add another."); return;
+    }
     if (!names.includes(name)) names.push(name);
     const item = { name, start, end, box: [...box] };
     if (editing < 0) examples.push(item); else examples[editing] = item;
@@ -181,7 +200,21 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
   };
   get("list").onclick = e => {
     const button = e.target.closest("button");
-    if (!button || dirty) return;
+    if (!button || !ready) return;
+    if (button.hasAttribute("data-listen-example")) {
+      const sample = examples[+button.dataset.listenExample];
+      if (audition === sample && !video.paused) { video.pause(); return; }
+      if (audition !== sample) video.currentTime = sample.start;
+      audition = sample;
+      video.play().catch(err => showError(err.message));
+      showAudition();
+      limitAudition();
+      return;
+    }
+    if (dirty) return;
+    if (audition) video.pause();
+    audition = null;
+    clearTimeout(auditionTimer);
     if (button.hasAttribute("data-delete-example")) {
       examples.splice(+button.dataset.deleteExample, 1);
       reset(); listExamples(); remember(examples.map(e => ({ ...e, box: [...e.box] }))); return;
@@ -196,15 +229,26 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
 
   const observer = new ResizeObserver(frameRect);
   observer.observe(video);
+  function limitAudition() {
+    clearTimeout(auditionTimer);
+    if (!audition || video.paused) return;
+    const remaining = audition.end - video.currentTime;
+    if (remaining <= 0.005) {
+      const end = audition.end;
+      audition = null; video.pause(); video.currentTime = end;
+    } else auditionTimer = setTimeout(limitAudition, remaining * 1000);
+  }
   const updateTime = () => {
     get("seek").value = video.currentTime; get("time").textContent = cropTime(video.currentTime);
     drawOverlay();
   };
   get("play").onclick = () => video.paused ? video.play().catch(e => showError(e.message)) : video.pause();
-  video.onplay = () => { get("play").textContent = "Pause"; };
-  video.onpause = () => { get("play").textContent = "Play"; };
-  video.ontimeupdate = video.onseeked = updateTime;
-  get("seek").oninput = () => { video.pause(); video.currentTime = +get("seek").value; updateTime(); };
+  video.onplay = () => { get("play").textContent = "Pause"; showAudition(); };
+  video.onpause = () => { clearTimeout(auditionTimer); get("play").textContent = "Play"; showAudition(); };
+  video.ontimeupdate = updateTime;
+  video.onplaying = limitAudition;
+  video.onseeked = () => { updateTime(); limitAudition(); };
+  get("seek").oninput = () => { audition = null; video.pause(); video.currentTime = +get("seek").value; updateTime(); };
   video.onloadedmetadata = () => {
     if (closed) return;
     duration = Math.min(duration, round(video.duration));
@@ -221,6 +265,7 @@ export function speakerMarkerStep(sourceForm, options, previous, { api, submit, 
   const discard = id => { if (id) api("discard-speaker-preview", { preview: id }).catch(() => {}); };
   function close() {
     if (closed) return;
+    audition = null; clearTimeout(auditionTimer);
     closed = true; clearTimeout(timer); observer.disconnect(); removal.disconnect();
     dialog.removeEventListener("close", onDialogClose);
     video.onerror = null; video.pause(); video.removeAttribute("src"); video.load();

@@ -78,7 +78,7 @@ def _process_tree(command, env, gate):
 
 @contextmanager
 def prepared_import(options, key, report, cancel_event, *, saved_project=None,
-                    preview_only=False, preview_dir=None):
+                    preview_only=False, preview_dir=None, caption_range=False):
     """Stage a new import or resume encoding a snapshot of a saved Studio draft."""
     from .native import _game_root
     from .prepare import take_metadata, youtube_id
@@ -114,6 +114,7 @@ def prepared_import(options, key, report, cancel_event, *, saved_project=None,
             key=key,
             savedProject=saved_project,
             previewOnly=preview_only,
+            captionRange=caption_range,
             previewDir=str(preview_dir) if preview_dir is not None else None,
             metadata=info,
             gameStage=str(game_stage) if game_stage else None,
@@ -187,6 +188,15 @@ def worker_main(stage):
         project = args["savedProject"]
         warnings = []
         install = options.get("install") is True
+        if args.get("captionRange"):
+            from .range_captions import transcribe_range
+            ensure(report)
+            rows = transcribe_range(options, stage, report)
+            output = project_dir(key)
+            output.mkdir()
+            (output / "captions.json").write_text(json.dumps(rows), encoding="utf8")
+            (stage / "result.json").write_text('{"warnings":[],"game":null}', encoding="utf8")
+            return 0
         if project is None:
             preview_dir = args.get("previewDir")
             ensure(report, not preview_dir and "://" in str(options.get("source", "")))

@@ -144,8 +144,8 @@ class WordHandoffTests(unittest.TestCase):
                         for c in project["cues"]
                     ],
                     [
-                        ("Mara", "Still there?", 0.4, 1.9, False),
-                        ("Kit", "Oh, YES!", 2.35, 3.65, False),
+                        ("Mara", "Still there?", 0, 2.4, False),
+                        ("Kit", "Oh, YES!", 1.85, 4, False),
                     ],
                 )
 

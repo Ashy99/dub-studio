@@ -49,6 +49,7 @@ export function bindTimelineMenu(surface, choices) {
       }
       menu.append(roles);
     }
+    if (actions.harmonise) menu.append(item("Harmonise caption…", actions.harmonise));
     const add = item("Add voice track…", actions.add);
     add.insertAdjacentHTML("afterbegin", icon("plus"));
     menu.append(add);

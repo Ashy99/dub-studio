@@ -320,8 +320,9 @@ export class Timeline {
         const selected = this.host.selectedIds?.has(c.id) ?? (this.host.selected === c.id);
         return (
           '<button class="cue ' +
-          (selected ? "selected" : "") +
-          '" aria-pressed="' + selected + '" data-slot="' + c.timelineSlot + '" data-cue="' +
+          (selected ? "selected " : "") + (c.review ? "needs-review" : "") +
+          '" ' + (c.review ? 'aria-label="' + esc((c.text || "Untitled line") + " · Needs review") + '" ' : "") +
+          'aria-pressed="' + selected + '" data-slot="' + c.timelineSlot + '" data-cue="' +
           esc(c.id) +
           '" style="--role:' +
           color +
@@ -339,10 +340,9 @@ export class Timeline {
               " – " +
               timeLabel(c.end) +
               " · " +
-              c.text,
+              c.text + (c.review ? " · Needs review" : ""),
           ) +
           '"><span class="handle left" data-edge="left"></span><span class="cue-text">' +
-          (c.review ? "• " : "") +
           esc(c.text || "Untitled line") +
           "</span>" +
           wave(take?.peaks, color) +
@@ -429,8 +429,52 @@ export class Timeline {
         (rail.offsetWidth * this.host.audio.time) / p.duration +
         "px";
   }
+  showRange(range) {
+    this.root.classList.toggle("has-range", !!range);
+    if (!range || !this.host.project) return;
+    const duration = this.host.project.duration;
+    this.root.style.setProperty("--mark-in", 100 * range.start / duration + "%");
+    this.root.style.setProperty("--mark-width", 100 * (range.end - range.start) / duration + "%");
+  }
+  markRange(down, rail, project) {
+    const root = this.root, pointer = down.pointerId;
+    const time = event => round(this.railPercent(event, rail) * project.duration);
+    const anchor = time(down);
+    const interval = event => ({start: Math.min(anchor, time(event)), end: Math.max(anchor, time(event))});
+    const events = new AbortController(), listen = {signal: events.signal};
+    const endGesture = () => {
+      events.abort();
+      this.cancelGesture = null;
+      if (root.hasPointerCapture(pointer)) root.releasePointerCapture(pointer);
+      this.showRange(this.host.range);
+    };
+    this.cancelGesture = endGesture;
+    root.parentElement.focus({preventScroll:true});
+    root.setPointerCapture(pointer);
+    root.addEventListener("pointermove", e => {
+      if (e.pointerId === pointer) this.showRange(interval(e));
+    }, listen);
+    root.addEventListener("pointerup", e => {
+      if (e.pointerId !== pointer) return;
+      const range = interval(e);
+      endGesture();
+      if (range.end - range.start >= .1) this.host.setRange(range);
+      else this.host.seek(anchor);
+    }, listen);
+    root.addEventListener("lostpointercapture", endGesture, listen);
+    root.addEventListener("pointercancel", endGesture, listen);
+    window.addEventListener("blur", endGesture, listen);
+    window.addEventListener("keydown", e => {
+      if (e.key === "Escape") { e.preventDefault(); endGesture(); }
+    }, {...listen, capture:true});
+  }
   bind() {
     let suppressClick = false;
+    this.root.addEventListener("pointermove", e => {
+      if (this.host.tool !== "razor") return;
+      const rail = e.target.closest(".rail");
+      if (rail) rail.style.setProperty("--blade", 100 * this.railPercent(e, rail) + "%");
+    });
     this.root.addEventListener("click", e => {
       if (!suppressClick || !e.detail) return;
       e.preventDefault();
@@ -476,7 +520,16 @@ export class Timeline {
       }
       if (e.button !== 0) return;
       const el = e.target.closest("[data-cue]");
-      if (el && rail) this.startGesture(e, el, rail, p);
+      if (rail && this.host.tool === "range") {
+        e.preventDefault();
+        suppressClick = true;
+        this.markRange(e, rail, p);
+      } else if (el && rail && this.host.tool === "razor") {
+        e.preventDefault();
+        suppressClick = true;
+        this.host.razor(el.dataset.cue, this.railPercent(e, rail) * p.duration);
+        this.root.parentElement.focus({preventScroll:true});
+      } else if (el && rail) this.startGesture(e, el, rail, p);
       else if (rail) {
         suppressClick = true;
         this.surfaceGesture(e, rail, p, false);

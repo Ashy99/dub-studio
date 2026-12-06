@@ -217,7 +217,7 @@ class SpeakerCountTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [(c["start"], c["end"]) for c in saved["cues"]],
-                    [(0.2, 0.8), (1.2, 1.8), (2.2, 2.8)],
+                    [(0, 1.3), (0.7, 2.3), (1.7, 3)],
                 )
 
     def test_explicit_cast_size_reaches_isolated_worker(self):

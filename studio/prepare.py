@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import analysis, captions, counted_cast, handoffs, speaker_hints
+from . import analysis, captions, counted_cast, handoffs, speaker_hints, voice_references
 from .project import cue, library, project_dir, role, save, tool, uid
 
 
@@ -370,10 +370,12 @@ def assign(rows, segments, duration, draft=False, *, hints=(), word_speakers=Non
                          review_reasons=review_reasons, speaker_count=speaker_count)
 
 
-def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, review_reasons, speaker_count):
+def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, review_reasons, speaker_count,
+                  voice_matches=None, voice_marks=None):
     if speaker_count is not None:
         pool, lines, inferred, sounding = counted_cast.assign(
-            rows, segments, speaker_count, draft, hints, word_speakers or {}, review_reasons or {})
+            rows, segments, speaker_count, draft, hints, word_speakers or {}, review_reasons or {},
+            voice_matches=voice_matches, voice_marks=voice_marks)
         add_overlaps(lines, inferred, sounding, duration, lambda slot: pool[slot]["id"], extend_tail=False)
         return counted_cast.used_tracks(pool, lines), sorted(lines, key=lambda c: (c["start"], c["end"]))
     # Cluster identities are anonymous. Match clusters to names only when
@@ -402,9 +404,12 @@ def _assign_turns(rows, segments, duration, draft, *, hints, word_speakers, revi
     sample_clusters, sample_lines, ambiguous_lines = {}, {}, set()
     if hints:
         sample_clusters, sample_lines, ambiguous_lines = speaker_hints.match_hints(
-            rows, segments, hints, names if not draft else {}, draft=draft, stereo=stereo
+            rows, segments, hints, names if not draft else {}, draft=draft, stereo=stereo, voice_marks=voice_marks
         )
         names.update(sample_clusters)
+        if voice_matches and not stereo:
+            sample_lines.update(voice_matches)
+            ambiguous_lines.difference_update(voice_matches)
     tracks = {}
     caption_names = {name.casefold() for _, _, _, name in rows if name and not draft}
     caption_names.update(name.casefold() for name in sample_lines.values())
@@ -793,7 +798,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                         + str(exc)[:250]
                     )
             rows = named_rows(raw, mapping, start, duration)
-            word_times = [] if mode == "accurate" or (speaker_count or 0) > 1 else None
+            word_times = [] if mode == "accurate" or (speaker_count or 0) > 1 or hints else None
             caption_source = "Timed captions" if rows else "Local Whisper"
             mono = temp / "voices-16k.wav"
             # The game can use an authored cast sheet directly, including any
@@ -805,7 +810,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 and all(row[3] for row in rows)
             )
             identify = options.get("identify", True) and not mapped_for_game
-            if not rows or identify:
+            if not rows or identify or (hints and any(not row[3] for row in rows)):
                 ffmpeg(["-i", guide, "-ar", "16000", "-ac", "1", mono])
             segments = []
             if identify:
@@ -873,16 +878,32 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 rows, word_speakers, review_reasons = handoffs.split_rows(
                     rows, possible_handoffs, word_times, segments
                 )
+            draft_speech = caption_source.startswith("Local Whisper")
+            voice_matches, voice_marks = {}, None
+            if hints and caption_source != "Local Whisper · stereo duet":
+                voice_matches, uncertain_voices, voice_marks = voice_references.match(
+                    mono, rows, segments, hints, draft=draft_speech, report=report, notes=notes,
+                    speaker_count=speaker_count,
+                )
+                review_reasons = {**uncertain_voices, **review_reasons}
             roles, cues = _assign_turns(
                 rows,
                 segments,
                 duration,
-                draft=caption_source.startswith("Local Whisper"),
+                draft=draft_speech,
                 hints=hints,
                 word_speakers=word_speakers,
                 review_reasons=review_reasons,
                 speaker_count=speaker_count,
+                voice_matches=voice_matches,
+                voice_marks=voice_marks,
             )
+            if identify or caption_source.startswith("Local Whisper"):
+                from .line_timing import player_window
+
+                for line in cues:
+                    if line["text"].strip():
+                        line["start"], line["end"] = player_window(line["start"], line["end"], 0, duration)
             report("Saving the timeline and waveforms…")
             peak_data = {
                 "guide": analysis.waveform(guide),
@@ -910,7 +931,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 prepSeconds=round(time.monotonic() - before, 2),
             )
             if hints:
-                project["speakerHints"] = hints
+                project["speakerHints"] = speaker_hints.bind_roles(hints, roles)
             if speaker_count:
                 project["speakerCount"] = speaker_count
             save(project)

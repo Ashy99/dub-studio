@@ -159,7 +159,9 @@ class SpeakerHintTests(unittest.TestCase):
                     lambda _: None,
                 )
                 project = load(key)
-            self.assertEqual(project["speakerHints"], [hint])
+            saved_hint = {**hint, "role": project["roles"][0]["id"]}
+            self.assertEqual(project["speakerHints"], [saved_hint])
+            self.assertEqual(speaker_hints.validate_hints([saved_hint], 4), [saved_hint])
             self.assertEqual(project["sourceStart"], 3)
             self.assertEqual(
                 [(c["start"], c["end"]) for c in project["cues"]], [(1, 2)]

@@ -32,6 +32,7 @@ export class StudioAudio {
   getTracks() {
     const p = this.project;
     if (!p) return [];
+    if (this.guideOnly) return [{file: "guide.wav", start: 0, end: p.duration, offset: 0, gain: 1}];
     const all = [];
     if (p.guide > 0)
       all.push({
@@ -99,8 +100,9 @@ export class StudioAudio {
       ),
     );
   }
-  async play(end = null) {
+  async play(end = null, guideOnly = false) {
     this.limit = end;
+    this.guideOnly = guideOnly;
     const request = ++this.serial;
     await this.prime();
     if (request !== this.serial) return false;
@@ -112,6 +114,7 @@ export class StudioAudio {
     this.video.pause();
     this.stopSources();
     this.limit = null;
+    this.guideOnly = false;
   }
   stopSources() {
     this.scheduleId = (this.scheduleId || 0) + 1;

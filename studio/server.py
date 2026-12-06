@@ -41,6 +41,7 @@ log = logging.getLogger("dubstudio")
 lock = threading.RLock()
 dialog_lock = threading.Lock()
 pending = {}
+editor_writes = {}
 import_requests = {}
 BUSY_STATUSES = {"queued", "working", "cancelling"}
 windows = set()
@@ -296,12 +297,13 @@ def inventory():
                 if not (v.get("nameTracks") or v.get("reviewLines")) or k in reviews
             }
         )
-        jobs = copy.deepcopy(list(reviews.values()))
+        jobs = [{k: copy.deepcopy(v) for k, v in item.items() if k != "captionRows"}
+                for item in reviews.values()]
     return dict(projects=projects, jobs=jobs, folder=str(root),
                 transcriptionMode=preferred_transcription_mode())
 
 
-def safe_save(p):
+def safe_save(p, write_id=None):
     # Media identity comes from the importer. Only the editing surface can change.
     with lock:
         original = load(p["id"])
@@ -313,7 +315,55 @@ def safe_save(p):
             original[k] = p[k]
         original["revision"] = original.get("revision", 0) + 1
         save(original)
+        editor_writes.pop(p["id"], None)
+        if isinstance(write_id, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", write_id):
+            if len(editor_writes) >= 128:
+                editor_writes.pop(next(iter(editor_writes)))
+            editor_writes[p["id"]] = (original["revision"], write_id)
     return {"ok": True, "revision": original["revision"]}
+
+
+def recover_line_edits(data):
+    """Apply last-second inspector edits only to fields whose baseline still matches."""
+    key, edits = data["project"], data.get("edits")
+    if not isinstance(edits, list) or len(edits) > 6000:
+        raise ValueError("Invalid line edits.")
+    with lock:
+        project = load(key)
+        revision = project.get("revision", 0)
+        own_write = editor_writes.get(key) == (revision, data.get("writeId"))
+        roles = {r["id"] for r in project["roles"]}
+        cues = {c["id"]: c for c in project["cues"]}
+        changed = 0
+        for edit in edits:
+            if not isinstance(edit, list) or len(edit) not in (4, 5):
+                raise ValueError("Invalid line edit.")
+            cid, field, before, after, *sent = edit
+            if not isinstance(cid, str) or field not in ("text", "review", "role"):
+                raise ValueError("Invalid line field.")
+            if field == "review":
+                if not isinstance(after, bool):
+                    raise ValueError("Invalid review flag.")
+            elif not isinstance(after, str):
+                raise ValueError("Invalid line value.")
+            if field == "role" and after not in roles:
+                continue
+            cue = cues.get(cid)
+            if cue is None or cue.get(field) == after:
+                continue
+            if cue.get(field) != before and not (own_write and sent and cue.get(field) == sent[0]):
+                continue
+            cue[field] = after
+            if field == "role":
+                cue.pop("timelineSlot", None)
+            elif field == "review" and not after:
+                cue.pop("reviewReason", None)
+            changed += 1
+        if changed:
+            project["revision"] = revision + 1
+            save(project)
+            editor_writes.pop(key, None)
+        return {"ok": True, "changed": changed, "revision": project.get("revision", 0)}
 
 
 def name_draft_voices(project, cast, report):
@@ -678,7 +728,57 @@ def review_action(route, data):
         return result
 
 
+def generate_range_captions(data):
+    from .project import number
+
+    project = load(data["id"])
+    roles = {r["id"]: r["name"] for r in project["roles"]}
+    hints = []
+    for hint in project.get("speakerHints", []):
+        name = roles.get(hint["role"]) if hint.get("role") else hint.get("name")
+        if name in roles.values():
+            hints.append({**hint, "name": name})
+    start = number(data["start"], 0, project["duration"])
+    end = number(data["end"], start + .099999, project["duration"])
+    options = dict(source=str((project_dir(project["id"]) / "guide.wav").resolve()),
+                   start=start, end=end, identify=False, language=project.get("language") or "auto",
+                   transcriptionMode=transcription_mode(data),
+                   allowMediumDownload=data.get("allowMediumDownload") is True,
+                   sourceTitle=project["title"], speakerHints=hints, speakerCount=project.get("speakerCount"))
+    key = uid()
+    request = ImportRequest(options)
+
+    def run(report):
+        with prepared_import(options, key, report, request.stop, caption_range=True) as (folder, _, _, _):
+            rows = json.loads((folder / "captions.json").read_bytes())
+        if not rows:
+            return {"message": "No speech detected in the marked range."}
+        for row in rows:
+            matches = [role_id for role_id, name in roles.items() if name == row.get("speakerName")]
+            if len(matches) == 1:
+                row["speakerRole"] = matches[0]
+        return dict(status="attention", captionRows=rows, message=f"{len(rows)} captions ready to review.")
+
+    with lock:
+        result = job(run, "Transcribing marked range", key=key, import_request=request)
+        pending[key].update(captionProject=project["id"], rangeStart=start, rangeEnd=end)
+    return result
+
+
 def handle_api(route, data, query):
+    if route == "generate-range-captions":
+        return generate_range_captions(data)
+    if route in ("range-caption-preview", "dismiss-range-captions"):
+        with lock:
+            item = pending.get(data["job"], {})
+            if "captionRows" not in item:
+                raise ValueError("This caption preview is no longer available.")
+            if route == "range-caption-preview":
+                return dict(project=item["captionProject"], start=item["rangeStart"], end=item["rangeEnd"],
+                            rows=item["captionRows"])
+            item.pop("captionRows")
+            item.update(status="ready", message="Caption preview closed.")
+            return {"ok": True}
     if route == "transcription-model":
         return {"cached": cached_transcription_model("medium") is not None}
     if route == "clear-completed":
@@ -717,6 +817,16 @@ def handle_api(route, data, query):
         return probe_source(data["source"])
     if route == "prepare":
         return prepare_job(data)
+    if route == "trim-project":
+        from .trim import trim_bounds, trim_project
+
+        with lock:
+            project = load(data["id"])
+            if data.get("revision") != project.get("revision", 0):
+                raise ValueError("This project changed. Reopen it before trimming.")
+            start, end = trim_bounds(project, data.get("start"), data.get("end"))
+            return job(lambda report: trim_project(project, start, end, report),
+                       "Trimming " + project["title"])
     if route == "cancel-import":
         return cancel_import(data["job"])
     if route in ("track-names", "confirm-track-names", "uncertain-lines", "confirm-uncertain-lines"):
@@ -746,7 +856,9 @@ def handle_api(route, data, query):
             f"Installing {project['title']}",
         )
     if route == "save":
-        return safe_save(data["project"])
+        return safe_save(data["project"], data.get("writeId"))
+    if route == "recover-line-edits":
+        return recover_line_edits(data)
     if route == "take":
         from .audio import import_take
         from .tooling import ensure

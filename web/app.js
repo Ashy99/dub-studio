@@ -4,8 +4,11 @@ import { StudioAudio } from "./audio.js";
 import { cropStep, cropTime, timeInput } from "./crop.js";
 import { speakerMarkerStep } from "./speaker-markers.js";
 import { bindTimelineMenu } from "./timeline-menu.js";
-import { showLineReview } from "./line-review.js";
+import { showHarmonies } from "./harmony.js";
+import { showCaptionPreview } from "./range-captions.js";
+import { flaggedLines, nextFlag, mountReviewBar, LineEditRecovery } from "./line-review.js";
 import { bindPlaybackShortcut } from "./playback-shortcut.js";
+import { showProjectTrim } from "./trim-project.js";
 mountIcons();
 const $ = (id) => document.getElementById(id),
   uid = () => crypto.randomUUID().replaceAll("-", "");
@@ -13,6 +16,7 @@ const content = $("dialog-content"),
   dialog = $("dialog");
 let dialogType = "",
   followReviewJob = null,
+  followTrimJob = null,
   trackPreview = null,
   view = "line",
   library = { projects: [], jobs: [] },
@@ -25,6 +29,8 @@ let dialogType = "",
   cc = true,
   rec = null,
   recordingBusy = false;
+let editTool = "select", editRange = null;
+let followCaptionJob = null;
 let undo = [],
   redo = [],
   pending = 0,
@@ -38,6 +44,8 @@ let undo = [],
   loading = false,
   recordRequest = 0;
 const audio = new StudioAudio($("video"));
+const lineRecovery = new LineEditRecovery();
+let reviewSubmitting = null, drawReviewBar;
 const media = (id, file) =>
   "media/" + encodeURIComponent(id) + "/" + encodeURIComponent(file);
 const status = (msg) => {
@@ -110,6 +118,8 @@ async function api(path, data, raw = false) {
 }
 function modal(type, title, html) {
   stopTrackPreview();
+  if (type !== "jobs") followCaptionJob = null;
+  if (type !== "jobs") followTrimJob = null;
   if (type !== "jobs") followReviewJob = null;
   dialogType = type;
   $("dialog-title").textContent = title;
@@ -123,6 +133,8 @@ function closeModal() {
 $("close-dialog").onclick = closeModal;
 dialog.addEventListener("close", () => {
   if (dialog.open) return;
+  followCaptionJob = null;
+  followTrimJob = null;
   stopTrackPreview();
   followReviewJob = null;
   dialogType = "";
@@ -155,11 +167,13 @@ async function flush() {
   }
   const target = p,
     version = pending;
-  saving = api("save", { project: p })
+  saving = api("save", { project: p, writeId: lineRecovery.beginWrite(p) })
     .then((result) => {
       if (target === p) {
         if (result.revision !== undefined) p.revision = result.revision;
         persisted = version;
+        if (pending === persisted) lineRecovery.clear(target);
+        else lineRecovery.acknowledge();
         $("save-status").textContent =
           version === pending ? "Saved locally" : "Saving…";
       }
@@ -220,6 +234,7 @@ function restore(from, to) {
 function pause() {
   audio.pause();
   $("play").innerHTML = icon("play");
+  updateReviewBar();
 }
 function seek(t) {
   if (recordingBusy) return;
@@ -227,6 +242,7 @@ function seek(t) {
   position();
 }
 function setSelection(ids, primary, anchor = primary, tracks = []) {
+  if (audio.guideOnly && primary !== selected) pause();
   selectedIds = new Set(ids);
   selectedTrackIds = new Set(tracks);
   selected = selectedIds.has(primary) ? primary : selectedIds.values().next().value ?? null;
@@ -478,32 +494,42 @@ function addLine() {
   });
   $("cue-text")?.focus();
 }
-function splitLine() {
-  const c = active(),
-    t = round(audio.time);
-  if (selectedIds.size > 1) return;
-  if (!c || t <= c.start + 0.03 || t >= c.end - 0.03) {
-    status("Place the playhead inside the selected line to split it.");
+function splitAt(lines, time) {
+  const t = round(time);
+  const targets = lines.filter(c => t > c.start + 0.03 && t < c.end - 0.03);
+  if (!targets.length) {
+    status("Place the cut inside a voice clip.");
     return;
   }
-  const words = c.text.trim().split(/\s+/),
-    cut = clamp(
-      Math.round((words.length * (t - c.start)) / (c.end - c.start)),
-      1,
-      words.length,
-    );
   change((p) => {
-    const right = structuredClone(c);
-    right.id = uid();
-    right.start = t;
-    right.text = words.slice(cut).join(" ");
-    for (const take of right.takes)
-      take.offset = round((take.offset || 0) + t - c.start);
-    c.text = words.slice(0, cut).join(" ");
-    c.end = t;
-    p.cues.push(right);
-    selectOnly(right.id);
+    const added = [];
+    for (const c of targets) {
+      const words = c.text.trim().split(/\s+/);
+      const cut = clamp(Math.round(words.length * (t - c.start) / (c.end - c.start)), 1, words.length);
+      const right = structuredClone(c);
+      right.id = uid();
+      right.start = t;
+      right.text = words.slice(cut).join(" ");
+      for (const take of right.takes) take.offset = round((take.offset || 0) + t - c.start);
+      c.text = words.slice(0, cut).join(" ");
+      c.end = t;
+      p.cues.push(right);
+      added.push(right.id);
+    }
+    setSelection(added, added[0]);
   });
+}
+function setEditTool(tool) {
+  editTool = tool;
+  $("sequence").dataset.tool = tool;
+  $("split").setAttribute("aria-pressed", tool === "razor");
+  $("range-tool").setAttribute("aria-pressed", tool === "range");
+}
+function setEditRange(range) {
+  editRange = range;
+  timeline.showRange(range);
+  $("caption-range").hidden = !range;
+  if (range) $("caption-range").title = "Generate captions from " + cropTime(range.start) + " to " + cropTime(range.end);
 }
 const timeline = new Timeline($("sequence"), {
   get project() {
@@ -524,6 +550,10 @@ const timeline = new Timeline($("sequence"), {
   get recording() {
     return recordingBusy;
   },
+  get tool() { return editTool; },
+  get range() { return editRange; },
+  setRange: setEditRange,
+  razor: (id, time) => splitAt(p.cues.filter(c => c.id === id), time),
   audio,
   change,
   pause,
@@ -538,6 +568,7 @@ const timeline = new Timeline($("sequence"), {
 });
 bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
   if (!p || recordingBusy || dialog.open) return null;
+  const harmonyTracks = new Set(selectedTrackIds);
   if (cueId && !selectedIds.has(cueId)) {
     selectOnly(cueId);
     view = "line";
@@ -550,6 +581,10 @@ bindTimelineMenu($("timeline-scroll"), (cueId, laneId) => {
     roles: p.roles.map(r => ({...r, color: roleColor(r.id)})),
     common: roles.size === 1 ? roles.values().next().value : null,
     assign: role => commitMove(ids, {role}),
+    harmonise: cueId ? () => {
+      const source = p.cues.find(c => c.id === cueId);
+      if (source) showHarmonies(source, p, harmonyTracks, {modal, closeModal, change, setSelection, uid});
+    } : null,
     add: () => newRole(ids),
     deleteTrack: laneId && !cueId ? () => deleteVoiceTracks(new Set([laneId])) : null,
     focus: () => cueId ? focusCue(cueId) : $("timeline-scroll").focus({preventScroll:true}),
@@ -577,6 +612,7 @@ function render() {
     "rewind",
     "export",
     "new-line",
+    "trim-project",
     "zoom",
     "fit",
     "fullscreen",
@@ -587,7 +623,7 @@ function render() {
   $("library").disabled = recordingBusy;
   $("jobs").disabled = recordingBusy;
   $("loop").disabled = !c || recordingBusy;
-  $("split").disabled = !c || selectedIds.size > 1 || recordingBusy;
+  $("split").disabled = $("range-tool").disabled = $("caption-range").disabled = !p || recordingBusy;
   $("undo").disabled = !undo.length || recordingBusy;
   $("redo").disabled = !redo.length || recordingBusy;
   $("line-tab").disabled = $("mix-tab").disabled = recordingBusy;
@@ -597,6 +633,7 @@ function render() {
   $("cc").setAttribute("aria-pressed", cc);
   inspector();
   timeline.render();
+  updateReviewBar();
   captionCache = "";
   position();
 }
@@ -663,6 +700,7 @@ function inspector() {
         icon("check") +
         " Reviewed</button>") +
     "</div>" +
+    (c.review && c.reviewReason ? '<p class="hint review-reason">' + esc(c.reviewReason) + '</p>' : '') +
     '<label class="field">Line text<textarea id="cue-text" rows="2" maxlength="4000">' +
     esc(c.text) +
     "</textarea></label>" +
@@ -713,6 +751,7 @@ function inspector() {
       rememberUndo(snapshot());
       textEntryStarted = true;
     }
+    lineRecovery.remember(c, "text");
     c.text = e.target.value;
     markChanged();
     timeline.render();
@@ -723,10 +762,14 @@ function inspector() {
   };
   $("cue-text").onblur = () => {
     textEntryStarted = false;
+    flush().catch(alertError);
   };
   $("cue-role").onchange = (e) => {
     const id = e.target.value;
-    change(() => (c.role = id));
+    if (!p.roles.some(r => r.id === id) || c.role === id) return;
+    lineRecovery.remember(c, "role");
+    change(() => { c.role = id; delete c.timelineSlot; });
+    flush().catch(alertError);
   };
   for (const [field, key] of [
     ["cue-start", "start"],
@@ -754,7 +797,14 @@ function inspector() {
       } else
         change(() => (c.end = round(clamp(n, c.start + 0.015, p.duration))));
     };
-  $("review").onclick = () => change(() => (c.review = !c.review));
+  $("review").onclick = () => {
+    lineRecovery.remember(c, "review");
+    change(() => {
+      c.review = !c.review;
+      if (!c.review) delete c.reviewReason;
+    });
+    flush().catch(alertError);
+  };
   $("delete-line").onclick = deleteSelectedClips;
   $("take-select").onchange = (e) => {
     const v = e.target.value;
@@ -893,8 +943,9 @@ audio.onLimit = handle(async () => {
       finishRecording();
       return;
     }
+    const wasLinePreview = audio.guideOnly;
     pause();
-    if (loop && active()) {
+    if (!wasLinePreview && loop && active()) {
       seek(active().start);
       await play();
     }
@@ -951,28 +1002,80 @@ $("play").onclick = handle(toggleMainPlayback);
 bindPlaybackShortcut(handle((target) => {
   if (recordingBusy) return finishRecording();
   if (dialog.open) {
+    if (dialogType === "trim-project") {
+      if (!$("trim-form").inert) $("trim-play").click();
+      return;
+    }
     const marker = $("speaker-marker-review");
     if (marker) {
       if (!marker.inert && !$("marker-editor").hidden) $("marker-play").click();
       return;
     }
-    if (dialogType === "line-review" || dialogType === "track-names") {
-      let button = $("review-preview");
-      if (dialogType === "track-names") {
-        const row = target.closest?.(".track-name-row");
-        button = trackPreview && !trackPreview.sample.paused ? trackPreview.button :
-          row?.querySelector("[data-track-preview]") ?? trackPreview?.button ?? content.querySelector("[data-track-preview]");
-      }
+    if (dialogType === "track-names") {
+      const row = target.closest?.(".track-name-row");
+      const button = trackPreview && !trackPreview.sample.paused ? trackPreview.button :
+        row?.querySelector("[data-track-preview]") ?? trackPreview?.button ?? content.querySelector("[data-track-preview]");
       if (button && !button.closest("[inert]")) button.click();
       return;
     }
   }
   return toggleMainPlayback();
 }), () => !$("model-download").open && Boolean(p || recordingBusy || (dialog.open &&
-  ($("speaker-marker-review") || dialogType === "line-review" || dialogType === "track-names"))));
+  ($("speaker-marker-review") || dialogType === "track-names"))));
 $("rewind").onclick = () => seek(0);
+$("trim-project").onclick = handle(async () => {
+  if (!p || recordingBusy || dialog.open) return;
+  const project = p;
+  pauseMainForPreview();
+  await flush();
+  if (p !== project || recordingBusy || dialog.open) return;
+  showProjectTrim(project, editRange, audio.time, {
+    modal, media,
+    submit: async (start, end) => {
+      const form = $("trim-form");
+      const {job} = await api("trim-project", {id: project.id, revision: project.revision, start, end});
+      if (form.isConnected && dialog.open && dialogType === "trim-project") {
+        jobsDialog();
+        followTrimJob = job;
+      }
+      await poll();
+    },
+  });
+});
 $("new-line").onclick = addLine;
-$("split").onclick = splitLine;
+$("split").onclick = () => setEditTool(editTool === "razor" ? "select" : "razor");
+$("range-tool").onclick = () => setEditTool(editTool === "range" ? "select" : "range");
+$("caption-range").onclick = handle(async () => {
+  if (!p || !editRange || recordingBusy) return;
+  const project = p, range = {...editRange};
+  const button = $("caption-range");
+  button.disabled = true;
+  try {
+    await flush();
+    let mode = project.transcriptionMode || "fast", allowMediumDownload = false;
+    if (mode === "accurate" && !(await api("transcription-model")).cached) {
+      const decision = await confirmMediumDownload();
+      if (decision === "fast") mode = "fast";
+      else if (decision === "download") allowMediumDownload = true;
+      else return;
+    }
+    if (p !== project || recordingBusy) return;
+    const result = await api("generate-range-captions", {id:project.id, ...range,
+      transcriptionMode:mode, allowMediumDownload});
+    jobsDialog();
+    followCaptionJob = result.job;
+    await poll();
+  } finally { button.disabled = !p || recordingBusy; }
+});
+async function reviewRangeCaptions(job) {
+  const draft = await api("range-caption-preview", {job});
+  if (!dialog.open || dialogType !== "jobs") return;
+  if (p?.id !== draft.project) await openProject(draft.project);
+  if (p?.id !== draft.project || recordingBusy) return;
+  pause();
+  showCaptionPreview(draft, p, {modal, closeModal, change, setSelection, uid, handle, flush,
+    done:async () => { await api("dismiss-range-captions", {job}); await poll(); }});
+}
 $("undo").onclick = () => restore(undo, redo);
 $("redo").onclick = () => restore(redo, undo);
 $("loop").onclick = handle(async () => {
@@ -1036,13 +1139,31 @@ document.addEventListener("keydown", (e) => {
       render();
       focusSelection();
     } else boxSelect(p.cues.map(c => c.id));
+  } else if (command && k === "k") {
+    e.preventDefault();
+    if (!e.repeat) {
+      const tracks = e.shiftKey ? [] : [...selectedTrackIds];
+      const selectedHere = p.cues.filter(c => selectedIds.has(c.id) && c.start < audio.time && audio.time < c.end);
+      const scope = tracks.length ? p.cues.filter(c => tracks.includes(c.role)) :
+        !e.shiftKey && selectedHere.length ? selectedHere : p.cues;
+      splitAt(scope, audio.time);
+    }
   } else if (command) return;
+  else if (!e.shiftKey && (k === "c" || k === "v")) setEditTool(k === "c" ? "razor" : "select");
+  else if (!e.shiftKey && (k === "i" || k === "o")) {
+    const t = round(audio.time);
+    const start = k === "i" ? t : editRange && editRange.start < t ? editRange.start : 0;
+    const end = k === "o" ? t : editRange && editRange.end > t ? editRange.end : p.duration;
+    if (end - start >= .1) setEditRange({start, end});
+  }
   else if (onTimeline && (k === "delete" || k === "backspace")) {
     e.preventDefault();
     if (e.repeat) return;
     if (selectedTrackIds.size) deleteVoiceTracks(selectedTrackIds);
     else deleteSelectedClips();
   } else if (onTimeline && k === "escape") {
+    setEditTool("select");
+    setEditRange(null);
     boxSelect([]);
   } else if (onTimeline && k === "f2" && (e.target.closest("[data-track-select]") || selectedTrackIds.size === 1)) {
     e.preventDefault();
@@ -1050,7 +1171,8 @@ document.addEventListener("keydown", (e) => {
   } else if (onTimeline && selectedTrackIds.size && (k === "m" || k === "s")) {
     e.preventDefault();
     if (!e.repeat) toggleTrackMix(k === "m" ? "mute" : "solo");
-  } else if (k === "s" && !selectedTrackIds.size && !e.repeat) splitLine();
+  } else if (k === "s" && !selectedTrackIds.size && selectedIds.size <= 1 && !e.repeat)
+    splitAt(active() ? [active()] : [], audio.time);
   else if (k === "l" && !e.repeat) $("loop").click();
   else if (k === "home") {
     e.preventDefault();
@@ -1062,11 +1184,12 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("beforeunload", (e) => {
   if (pending !== persisted || recordingBusy) {
+    lineRecovery.checkpoint(p);
     e.preventDefault();
     e.returnValue = "";
   }
 });
-async function openProject(id) {
+async function openProject(id, focusFlag = false) {
   if (recordingBusy || loading) return;
   loading = true;
   try {
@@ -1079,10 +1202,16 @@ async function openProject(id) {
         )
       )
         throw e;
+      lineRecovery.clear(p);
     }
+    const stored = lineRecovery.stored(id);
+    if (stored) await api("recover-line-edits", stored);
     const next = await api("project?id=" + encodeURIComponent(id));
+    lineRecovery.clear(next);
     pause();
     p = next;
+    setEditTool("select");
+    setEditRange(null);
     p.revision ??= 0;
     pending = persisted = 0;
     saveError = null;
@@ -1090,7 +1219,8 @@ async function openProject(id) {
     redo = [];
     loop = false;
     view = "line";
-    selectOnly([...p.cues].sort((a, b) => a.start - b.start)[0]?.id);
+    const flag = (focusFlag || p.importReview?.step === "lines") && flaggedLines(p)[0];
+    selectOnly((flag || [...p.cues].sort((a, b) => a.start - b.start)[0])?.id);
     timeline.zoom = 1;
     $("zoom").value = "1";
     audio.setProject(p, (file) => media(id, file));
@@ -1098,6 +1228,7 @@ async function openProject(id) {
     localStorage.setItem("dubstudio.last", id);
     closeModal();
     render();
+    if (flag) seek(flag.start);
     status(p.notes?.[0] || "Ready to rehearse.");
   } finally {
     loading = false;
@@ -1356,7 +1487,7 @@ function addDialog(previous = null) {
       importOption("identify", "Detect speakers and overlapping voices", "Use the audio on this PC to group lines by voice and find places where people speak together. Names in subtitle files supplied with local videos carry over.", true) +
       '<div id="speaker-settings"><label class="field speaker-count">Number of speakers<input id="speaker-count" type="number" min="1" max="8" step="1" placeholder="Auto" aria-describedby="speaker-count-hint"></label>' +
       '<p id="speaker-count-hint" class="hint">Enter 1–8 to limit how many voice tracks Studio creates, or leave blank for Auto.</p></div>' +
-      importOption("mark-speakers", "Mark speakers on video", "Pause the cropped clip and draw a box around a character while they speak. Name the character and set an example time range to help Studio assign their lines.") +
+      importOption("mark-speakers", "Mark speakers on video", "Give each character a name and mark two short examples where they speak alone. Studio compares how they sound with later lines and flags uncertain matches.") +
       importOption("review-track-names", "Name unidentified tracks", "Before finishing, listen to an example from each unidentified voice. Pick its character from the cast or add a character once and reuse it.") +
       importOption("review-uncertain-lines", "Review uncertain lines", "Pause before finishing if a speaker or line needs checking. Listen, correct the words or character, or continue with the line flagged.") +
       '</div><details id="import-advanced"><summary>Advanced tools</summary><div class="advanced-options">' +
@@ -1541,6 +1672,13 @@ const statusNames = {
 };
 const importRequests = new Set();
 function jobActions(job) {
+  if (job.captionProject) {
+    if (job.status === "attention")
+      return '<button data-range-preview="' + esc(job.id) + '">Review captions</button>';
+    if (job.canCancel)
+      return '<button data-import-action="cancel" data-job="' + esc(job.id) + '">Cancel</button>';
+    return "";
+  }
   let reviewButton = "";
   if (job.status === "attention" && (job.nameTracks || job.reviewLines)) {
     const action = job.nameTracks ? "data-name-tracks" : "data-review-lines";
@@ -1596,6 +1734,8 @@ async function cancelImport(button) {
   }
 }
 function bindOpen() {
+  for (const button of content.querySelectorAll("[data-range-preview]"))
+    button.onclick = handle(() => reviewRangeCaptions(button.dataset.rangePreview));
   content.querySelectorAll("[data-import-action]").forEach(button => {
     button.onclick = handle(() => cancelImport(button));
   });
@@ -1667,13 +1807,16 @@ async function poll() {
   if (request < appliedPoll) return library;
   appliedPoll = request;
   library = inventory;
+  if (p?.importReview?.step === "lines" && library.jobs.some(
+    job => job.id === p.id && ["ready", "cancelled"].includes(job.status))) delete p.importReview;
+  updateReviewBar();
   const live = library.jobs.filter(
       (j) => ["working", "queued", "cancelling"].includes(j.status),
     ),
     ready = library.jobs.filter(
       (j) => ["ready", "failed", "attention"].includes(j.status),
     );
-  const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines));
+  const reviews = ready.filter(j => j.status === "attention" && (j.nameTracks || j.reviewLines || j.captionProject));
   const active = live.length + reviews.length;
   $("jobs-name").textContent = active ? "Activity · " + active : "Activity";
   $("jobs").title = [live.length && (live.length + " in progress"), reviews.length && (reviews.length + " to review")]
@@ -1685,7 +1828,24 @@ async function poll() {
   jobIds = new Set(ready.map((j) => j.id));
   firstPoll = false;
   if (dialog.open && dialogType === "jobs") {
+    if (followCaptionJob) {
+      const task = library.jobs.find(item => item.id === followCaptionJob);
+      if (task && !["queued","working"].includes(task.status)) {
+        followCaptionJob = null;
+        if (task.status === "attention") { await reviewRangeCaptions(task.id); return library; }
+      }
+    }
     updateClearCompleted();
+    if (followTrimJob) {
+      const trim = ready.find(j => j.id === followTrimJob);
+      if (trim) {
+        followTrimJob = null;
+        if (trim.status === "ready" && trim.project) {
+          await openProject(trim.project);
+          return library;
+        }
+      }
+    }
     const html = jobsHTML();
     if (html !== lastJobsHTML) {
       const list = content.querySelector(".list");
@@ -1932,45 +2092,94 @@ async function reviewTrackNames(job, fromEditor = false) {
   });
   selects[0]?.focus();
 }
+function pendingLineImport() {
+  if (!p || p.importReview?.step !== "lines") return null;
+  const job = library.jobs.find(j => j.id === p.id);
+  if (job && ["ready", "cancelled", "working", "queued", "cancelling"].includes(job.status)) return null;
+  return p.importReview;
+}
+function updateReviewBar() {
+  if (!drawReviewBar) return;
+  drawReviewBar({lines: flaggedLines(p), current: selectedIds.size === 1 ? active() : null,
+    pendingImport: pendingLineImport(), busy: recordingBusy, playing: !!audio.guideOnly,
+    submitting: !!p && reviewSubmitting === p.id});
+}
+function inspectFlag(cue) {
+  if (!cue || recordingBusy) return;
+  setEditTool("select");
+  pause();
+  selectOnly(cue.id);
+  view = "line";
+  seek(cue.start);
+  render();
+  timeline.revealSlot(cue.role, cue.timelineSlot);
+  const scroller = $("timeline-scroll");
+  const el = $("sequence").querySelector('[data-cue="' + CSS.escape(cue.id) + '"]');
+  if (!el) return;
+  const b = el.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
+  const ruler = $("sequence").querySelector(".ruler");
+  const left = ruler.querySelector(".track-head").getBoundingClientRect().right + 4;
+  const top = ruler.getBoundingClientRect().bottom + 3;
+  const right = viewport.left + scroller.clientWidth - 4;
+  const bottom = viewport.top + scroller.clientHeight - 3;
+  if (b.left < left || b.width >= right-left) scroller.scrollLeft += b.left - left;
+  else if (b.right > right) scroller.scrollLeft += b.right - right;
+  if (b.top < top) scroller.scrollTop += b.top - top;
+  else if (b.bottom > bottom) scroller.scrollTop += b.bottom - bottom;
+}
+async function finishLineImport() {
+  const project = p;
+  if (!pendingLineImport() || reviewSubmitting === project.id || recordingBusy) return;
+  reviewSubmitting = project.id;
+  updateReviewBar();
+  try {
+    await flush();
+    if (p !== project) return;
+    await api("confirm-uncertain-lines", {job: project.id, revision: project.revision || 0, edits: {}});
+    if (p === project) jobsDialog();
+    await poll();
+  } finally {
+    reviewSubmitting = null;
+    updateReviewBar();
+  }
+}
+drawReviewBar = mountReviewBar($("timeline-scroll"), {
+  navigate(step) {
+    if (p) inspectFlag(nextFlag(flaggedLines(p), active(), audio.time, step));
+  },
+  preview: handle(async () => {
+    if (audio.guideOnly) { pause(); return; }
+    const c = active();
+    if (!c || selectedIds.size !== 1 || recordingBusy) return;
+    pause();
+    seek(c.start);
+    const playing = audio.play(c.end, true);
+    updateReviewBar();
+    try { if (await playing) $("play").innerHTML = icon("pause"); }
+    catch (error) { if (audio.guideOnly) pause(); throw error; }
+    finally { updateReviewBar(); }
+  }),
+  finish: handle(finishLineImport),
+});
 async function reviewUncertainLines(job, fromEditor = false) {
   if (recordingBusy || importRequests.has(job)) return;
-  await flush();
-  const target = fromEditor ? {project: job} : {job};
-  const review = await api("uncertain-lines", target);
-  if (importRequests.has(job)) return;
-  if (fromEditor ? p?.id !== job || dialog.open : !dialog.open || dialogType !== "jobs") return;
-
-  showLineReview(review, {
-    modal, handle, play: playTrackPreview, stop: stopTrackPreview,
-    submit: async (edits, trackNames) => {
-      const changed = Object.keys(edits).length || Object.keys(trackNames).length;
-      if (review.pendingReview || changed) {
-        await api("confirm-uncertain-lines", { ...target, revision: review.revision, edits, trackNames });
-      }
-      if (p?.id === review.project && changed) {
-        const current = p;
-        const latest = await api("project?id=" + encodeURIComponent(current.id));
-        if (p === current && pending === persisted) {
-          const before = snapshot();
-          const sameVersion = current.revision === review.revision;
-          Object.assign(current, latest);
-          if (sameVersion && snapshot() !== before) rememberUndo(before);
-          else if (!sameVersion) { undo = []; redo = []; }
-          pruneSelection();
-          render();
-          if (audio.playing) audio.schedule();
-        }
-      }
-      if (dialogType === "line-review" && dialog.open) {
-        if (review.pendingReview) jobsDialog();
-        else {
-          closeModal();
-          ($("mix-review-lines") || $("mix-tab")).focus();
-        }
-      }
-      await poll();
-    },
-  });
+  if (fromEditor) {
+    if (p?.id !== job) return;
+  } else {
+    await flush();
+    await api("uncertain-lines", {job});
+    if (dialogType !== "jobs" || !dialog.open || importRequests.has(job)) return;
+    await openProject(job, true);
+  }
+  if (p?.id !== job) return;
+  const first = flaggedLines(p)[0];
+  if (first) {
+    inspectFlag(first);
+    $("review-preview").focus({preventScroll: true});
+  } else {
+    updateReviewBar();
+    $("review-finish")?.focus({preventScroll: true});
+  }
 }
 let lastLibraryHTML = "";
 function refreshLibraryProjects() {
@@ -2198,5 +2407,9 @@ window.addEventListener("pageshow", () => {
   fetch("api/window-open", {method:"POST", body:JSON.stringify({window:windowId})}).catch(() => {});
 });
 window.addEventListener("pagehide", () => {
+  if (pending !== persisted) {
+    const edits = lineRecovery.checkpoint(p);
+    if (edits) navigator.sendBeacon("api/recover-line-edits", JSON.stringify(edits));
+  }
   navigator.sendBeacon("api/window-close", JSON.stringify({window:windowId}));
 });

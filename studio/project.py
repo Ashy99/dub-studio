@@ -250,8 +250,9 @@ def number(value, lo, hi):
     return value
 
 
-def save(p):
-    directory = project_dir(p["id"])
+def save(p, *, directory=None):
+    if directory is None:
+        directory = project_dir(p["id"])
     duration = number(p["duration"], 0.01, 150.1)
     if not isinstance(p["roles"], list) or len(p["roles"]) > 64:
         raise ValueError("A project can have up to 64 character tracks.")

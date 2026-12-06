@@ -2,6 +2,9 @@
 
 from collections import Counter, defaultdict
 import math
+import re
+
+from .project import cast_name_key
 
 
 def _number(value):
@@ -57,14 +60,29 @@ def validate_hints(value, duration):
             and y + h <= 1 + 1e-8
         ):
             raise ValueError("Draw a box around the speaker inside the video.")
-        result.append(
-            dict(
-                name=name,
-                start=start,
-                end=min(end, duration),
-                box=[x, y, min(w, 1 - x), min(h, 1 - y)],
-            )
+        sample = dict(
+            name=name, start=start, end=min(end, duration),
+            box=[x, y, min(w, 1 - x), min(h, 1 - y)],
         )
+        if isinstance(hint.get("role"), str) and re.fullmatch(r"[a-f0-9]{32}", hint["role"]):
+            sample["role"] = hint["role"]
+        result.append(sample)
+    return result
+
+
+def bind_roles(hints, roles):
+    """An imported project has fresh role IDs, even when its marks came from an old draft."""
+    ids = defaultdict(list)
+    for role in roles:
+        if "detectedName" not in role:
+            ids[cast_name_key(role["name"])].append(role["id"])
+    result = []
+    for hint in hints:
+        sample = {key: value for key, value in hint.items() if key != "role"}
+        matching = ids[cast_name_key(sample["name"])]
+        if len(matching) == 1:
+            sample["role"] = matching[0]
+        result.append(sample)
     return result
 
 
@@ -117,7 +135,7 @@ def spoken_windows(rows):
     return result
 
 
-def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo):
+def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo, voice_marks=None):
     """Return trusted cluster names, line names and indices needing review.
 
     A box identifies whom the user marked in that shot. Two boxes in the same
@@ -166,6 +184,7 @@ def match_hints(rows, segments, hints, authored_clusters, *, draft, stereo):
         if (
             who is not None
             and weight >= 0.5
+            and (voice_marks is None or (hint["name"], start, end) in voice_marks)
             and not other_hint
             and not conflicts_with_caption
             and not concurrent_text

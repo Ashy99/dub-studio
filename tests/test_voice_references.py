@@ -1,0 +1,134 @@
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from studio import prepare, voice_references as vr
+from studio.project import ROOT, load
+
+
+def mark(name, a, b):
+    return dict(name=name, start=a, end=b, box=[0, 0, 1, 1])
+
+
+def unit(x, y):
+    v = np.array([x, y], dtype=float)
+    return v / np.linalg.norm(v)
+
+
+class VoiceReferenceTests(unittest.TestCase):
+    def test_real_import_uses_unpadded_voice_samples_in_auto_and_counted_casts(self):
+        rows = [(a, a + 1, f"Line {i}") for i, a in enumerate((0, 2, 4, 6, 8, 10))]
+        hints = [mark(name, a, b) for name, (a, b, _) in zip(("Mara", "Kit", "Mara", "Kit"), rows)]
+        vectors = [unit(1, 0), unit(0, 1), unit(1, .1), unit(.1, 1), unit(.1, 1), unit(1, .1)]
+        # The diarizer confused these voices. Both held-out lines have identical cluster IDs.
+        turns = [(a, b, 0) for a, b, _ in rows]
+        for count in (None, 2):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                media = root / "Marked.mp4"
+                shutil.copyfile(ROOT / "demo" / "clip.mp4", media)
+                media.with_suffix(".srt").write_text("\n\n".join(
+                    f"{i+1}\n00:00:{a:02},000 --> 00:00:{b:02},000\n{text}" for i, (a,b,text) in enumerate(rows)
+                ), encoding="utf8")
+                calls = []
+                def encode(a,b):
+                    calls.append((a,b))
+                    return vectors[int(a // 2)]
+
+                with patch.dict(os.environ, DUBSTUDIO_LIBRARY=str(root/"library")), \
+                     patch.object(prepare.analysis, "recognize_speakers", return_value=turns), \
+                     patch.object(vr, "_load_encoder", return_value=encode) as encoder:
+                    key = prepare.prepare(dict(source=str(media), length=12, separate=False,
+                                               speakerHints=hints, speakerCount=count), lambda _: None)
+                    p = load(key)
+                roles = {r["id"]:r["name"] for r in p["roles"]}
+                self.assertEqual([roles[c["role"]] for c in p["cues"]], ["Mara","Kit","Mara","Kit","Kit","Mara"])
+                self.assertFalse(any(c["review"] for c in p["cues"]))
+                self.assertCountEqual(calls, [(a,b) for a,b,_ in rows])
+                encoder.assert_called_once()
+
+    def test_mixed_short_authored_and_direct_lines_never_become_acoustic_guesses(self):
+        hints = [mark("Kit",0,1)]
+        rows = [(0,1,"Marked",None), (2,3,"Known","Lou"), (4,4.3,"Yup",None),
+                (5,7,"Both",None), (8,9,"A",None), (8,9,"B",None)]
+        turns = [(0,6,0), (5.5,7,1), (8,9,1)]
+        with patch.object(vr, "_load_encoder") as load_encoder:
+            matches, reasons, _ = vr.match(None,rows,turns,hints,draft=False,report=lambda _:None,notes=[])
+        load_encoder.assert_not_called()
+        self.assertEqual(matches,{})
+        self.assertEqual(reasons,{2:vr.SHORT,3:vr.MIXED,4:vr.MIXED,5:vr.MIXED})
+
+    def test_contradictory_examples_cannot_name_distant_turns_on_the_same_cluster(self):
+        rows = [(0,1,"A",None), (2,3,"B",None), (4,5,"Later",None)]
+        hints = [mark("Kit",0,1), mark("Kit",2,3)]
+        with patch.object(vr,"_load_encoder",return_value=lambda a,b:unit(1,0) if a==0 else unit(0,1)):
+            matches, reasons, trusted = vr.match(None, rows, [(0,5,0)], hints,
+                                                  draft=True, report=lambda _:None, notes=[])
+        self.assertEqual(matches,{})
+        self.assertEqual(reasons,{2:vr.NO_PROFILE})
+        self.assertEqual(trusted,set())
+        roles, cues = prepare._assign_turns(rows, [(0,5,0)], 5, True, hints=hints,
+                                             word_speakers={}, review_reasons=reasons,
+                                             speaker_count=None, voice_matches=matches, voice_marks=trusted)
+        names = {r["id"]:r["name"] for r in roles}
+        self.assertEqual([names[c["role"]] for c in cues], ["Kit","Kit","Voice 1"])
+        self.assertTrue(cues[-1]["review"])
+
+    def test_competing_profiles_and_weak_unrepresented_voices_remain_for_review(self):
+        profiles = {"Kit":[unit(1,0),unit(1,.1)], "Mara":[unit(1,.3),unit(1,.5)]}
+        self.assertEqual(vr._identify(unit(1,.2), profiles, True),(None,vr.TIED))
+        self.assertEqual(vr._identify(unit(-.2,1), profiles, True),(None,vr.WEAK))
+        self.assertEqual(vr._consistent([unit(1,0),unit(0,1)]),[])
+        self.assertEqual(len(vr._consistent([unit(1,0),unit(1,.1),unit(0,1)])),2)
+
+    def test_recovers_only_contiguous_uncontested_audio_from_reference_marks(self):
+        rows = [(0, 2, "First sample", None), (3, 5, "Second sample", None),
+                (6, 8, "Solo return", None), (9, 11, "Mixed return", None)]
+        turns = [(0, 2, 0), (1.6, 2, 1), (3, 5, 0), (3, 3.4, 1),
+                 (6, 8, 0), (9, 11, 0), (10.6, 11, 1)]
+        calls = []
+        def encode(a, b):
+            calls.append((a, b))
+            return unit(1, 0)
+        with patch.object(vr, "_load_encoder", return_value=encode):
+            matches, reasons, trusted = vr.match(None, rows, turns, [mark("Kit", 0, 2), mark("Kit", 3, 5)],
+                                                  draft=True, report=lambda _: None, notes=[])
+        self.assertCountEqual(calls, [(0, 1.6), (3.4, 5), (6, 8)])
+        self.assertEqual(matches, {2: "Kit"})
+        self.assertEqual(reasons, {3: vr.MIXED})
+        self.assertEqual(trusted, set())
+        self.assertEqual(vr._reference_span(0, 2, [(0, 2, 0), (1.90, 2, 1)]), ((0, 1.9), True))
+        self.assertEqual(vr._reference_span(0, 2, [(0, 1.3, 0), (1.3, 2, 1)]), (None, False))
+        self.assertEqual(vr._reference_span(0, 2, [(0, 2, 0), (0, 2, 1)]), (None, False))
+
+    def test_conflicting_recovered_reference_cannot_invalidate_a_clean_sample(self):
+        rows = [(0, 1, "Clean", None), (2, 4, "Mixed", None), (5, 6, "Solo", None)]
+        turns = [(0, 1, 0), (2, 4, 0), (3.7, 4, 1), (5, 6, 0)]
+        with patch.object(vr, "_load_encoder", return_value=lambda a, b: unit(0, 1) if a == 2 else unit(1, 0)):
+            matches, reasons, trusted = vr.match(None, rows, turns, [mark("Kit",0,1), mark("Kit",2,4)],
+                                                  draft=True, report=lambda _: None, notes=[])
+        self.assertEqual(matches, {2: "Kit"})
+        self.assertEqual(reasons, {})
+        self.assertEqual(trusted, {("Kit", 0, 1)})
+
+    def test_missing_model_preserves_direct_marks_and_flags_comparison(self):
+        notes = []
+        with patch.object(vr, "_load_encoder", side_effect=OSError("offline")):
+            matches, reasons, _=vr.match(None, [(0,1,"A",None),(2,3,"B",None)],
+                                          [(0,3,0)],[mark("Kit",0,1)],draft=True,report=lambda _:None,notes=notes)
+        self.assertEqual(matches,{})
+        self.assertEqual(set(reasons),{1})
+        self.assertIn("offline",notes[0])
+
+    def test_range_reads_reference_audio_outside_selection_and_returns_only_new_rows(self):
+        marks = [mark("Kit", 1, 2), mark("Mara", 3, 4)]
+        rows = [(10, 11, "Later", None), (3, 4, "Marked", None)]
+        with patch.object(vr, "_load_encoder", return_value=lambda a, b: unit(1,0) if a == 1 else unit(0,1)):
+            names, reasons = vr.match_range(None, rows, marks, report=lambda _:None, notes=[])
+        self.assertEqual(names,{0:"Mara",1:"Mara"})
+        self.assertFalse(reasons)
