@@ -1461,16 +1461,12 @@ function castDialog() {
     };
   });
 }
-function linkStart(value) {
-  try {
-    const u = new URL(value),
-      s = u.searchParams.get("t") || u.searchParams.get("start") || new URLSearchParams(u.hash.slice(1)).get("t") || "";
-    if (/^\d+$/.test(s)) return +s;
-    const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(s);
-    return m && s ? +(m[1] || 0) * 3600 + +(m[2] || 0) * 60 + +(m[3] || 0) : 0;
-  } catch {
-    return 0;
-  }
+function linkStart(u) {
+  if (!u) return 0;
+  const s = u.searchParams.get("t") || u.searchParams.get("start") || new URLSearchParams(u.hash.slice(1)).get("t") || "";
+  if (/^\d+$/.test(s)) return +s;
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(s);
+  return m && s ? +(m[1] || 0) * 3600 + +(m[2] || 0) * 60 + +(m[3] || 0) : 0;
 }
 function helpButton(label, help, hint) {
   return '<button type="button" class="option-help" aria-label="Help for ' + esc(label) + '" title="' +
@@ -1493,7 +1489,7 @@ function confirmMediumDownload() {
 }
 function addDialog(previous = null) {
   let markedRange = previous;
-  const modeHelp = "Both modes transcribe YouTube audio on this PC. Fast considers fewer possible wordings to save time. More accurate uses Whisper Medium (about 1.5 GB on first download) and checks word timing at speaker changes when speaker detection is on.";
+  const modeHelp = "When Studio transcribes audio on this PC, Fast considers fewer possible wordings to save time. More accurate uses Whisper Medium (about 1.5 GB on first download) and checks word timing at speaker changes when speaker detection is on.";
   modal(
     "add",
     previous ? "Edit import settings" : "Add a clip",
@@ -1507,6 +1503,7 @@ function addDialog(previous = null) {
       '<select id="transcription-mode" aria-describedby="transcription-mode-help"><option value="fast">Fast</option><option value="accurate">More accurate (slower)</option></select></div></div>' +
       '<p class="hint" id="transcription-mode-help" hidden>' + esc(modeHelp) + '</p>' +
       '<div class="import-options">' +
+      importOption("youtube-captions", "Use YouTube captions", "Use the video's caption text and timing. Studio tries creator captions first, then automatic captions. If your clip has no usable captions, Studio transcribes it locally in the selected mode. More accurate falls back to Fast if Whisper Medium hasn't been downloaded.") +
       importOption("separate", "Separate guide vocals from backing", "Keep the music and effects playing when the original voices are muted for dubbing. Separation takes extra processing time.", true) +
       importOption("identify", "Detect speakers and overlapping voices", "Use the audio on this PC to group lines by voice and find places where people speak together. Names in subtitle files supplied with local videos carry over.", true) +
       '<div id="speaker-settings"><label class="field speaker-count">Number of speakers<input id="speaker-count" type="number" min="1" max="8" step="1" placeholder="Auto" aria-describedby="speaker-count-hint"></label>' +
@@ -1530,9 +1527,17 @@ function addDialog(previous = null) {
   mode.onchange = () => {
     if (!customReviewChoice) reviewLines.checked = mode.value === "accurate";
   };
-  $("source").oninput = () => {
-    $("start").placeholder = timeLabel(linkStart($("source").value), false);
+  const captions = $("youtube-captions"), source = $("source");
+  source.oninput = () => {
+    const url = URL.canParse(source.value) ? new URL(source.value) : null;
+    const youtube = url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password &&
+      ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"].includes(url.hostname);
+    $("start").placeholder = timeLabel(linkStart(url), false);
+    captions.closest(".import-option").hidden = captions.disabled = !youtube;
   };
+  source.value = previous?.source || "";
+  source.oninput();
+  captions.checked = previous?.useYoutubeCaptions === true;
   $("name-voices").onchange = () => {
     $("cast-context").hidden = !$("name-voices").checked;
   };
@@ -1541,8 +1546,6 @@ function addDialog(previous = null) {
     $("speaker-settings").hidden = !$("identify").checked;
   };
   if (previous) {
-    $("source").value = previous.source;
-    $("source").oninput();
     $("start").value = previous.start == null ? "" : cropTime(previous.start);
     $("clip-length").value = cropTime(previous.length ?? 150);
     $("language").value = previous.language ?? "en";
@@ -1597,7 +1600,8 @@ function addDialog(previous = null) {
       );
     const install = e.submitter ? e.submitter.id === "prepare" : (previous ? !!previous.install : true);
     const payload = {
-      source: $("source").value.trim(),
+      source: source.value.trim(),
+      useYoutubeCaptions: !captions.disabled && captions.checked,
       start,
       length,
       separate: $("separate").checked,
@@ -1636,7 +1640,7 @@ function addDialog(previous = null) {
     feedback.hidden = false;
     let returnToMode = false;
     try {
-      if (mode.value === "accurate") {
+      if (mode.value === "accurate" && !payload.useYoutubeCaptions) {
         feedback.textContent = "Checking for Whisper Medium on this PC…";
         const model = await api("transcription-model");
         if (!form.isConnected || !dialog.open) return;

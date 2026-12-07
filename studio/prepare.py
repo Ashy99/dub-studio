@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import analysis, captions, counted_cast, handoffs, speaker_hints, voice_references
+from . import analysis, captions, counted_cast, handoffs, speaker_hints, voice_references, youtube_captions
 from .project import cue, library, project_dir, role, save, tool, uid
 
 
@@ -769,14 +769,35 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                 media = json.loads((preview_dir / "media.json").read_bytes())
                 shutil.copyfile(preview_dir / "clip.mp4", directory / "clip.mp4")
             title, duration = media["title"], media["duration"]
-            # A preview prepared by an earlier version can contain YouTube
-            # captions or a cached download's sidecar. Always transcribe links.
-            if "://" in source:
-                raw, mapping = [], {}
-            else:
-                raw = media["raw"]
-                mapping = {int(idx): name for idx, name in media["mapping"].items()}
             notes, source_language = media["notes"], None
+            video_id = youtube_id(source) if "://" in source else None
+            request_captions = video_id is not None and options.get("useYoutubeCaptions") is True
+            caption_source = "Timed captions"
+            mapping = {}
+            if video_id:
+                # A cached MP4 or speaker preview may have stale local subtitles.
+                rows = []
+                if request_captions:
+                    timed, caption_source, source_language = youtube_captions.fetch(
+                        video_id, language, temp, report, window=(start, duration)
+                    )
+                    rows = captions.clipped(timed, start, duration)
+            else:
+                mapping = {int(idx): name for idx, name in media["mapping"].items()}
+                rows = named_rows(media["raw"], mapping, start, duration)
+            using_youtube_captions = request_captions and bool(rows)
+            if using_youtube_captions:
+                notes.append(f"Imported {len(rows)} timed lines from {caption_source}.")
+            elif not rows:
+                caption_source, source_language = "Local Whisper", None
+                if request_captions:
+                    fallback = "Using local transcription."
+                    if mode == "accurate" and not allow_medium and not analysis.cached_transcription_model("medium"):
+                        mode = "fast"
+                        fallback = "Using Fast transcription because Whisper Medium is not installed."
+                    message = f"No usable YouTube captions for this section. {fallback}"
+                    notes.append(message)
+                    report(message)
             if hints:
                 hints = speaker_hints.validate_hints(hints, duration)
             guide = directory / "guide.wav"
@@ -809,15 +830,13 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                         "Vocal separation failed. The guide contains the original mix. "
                         + str(exc)[:250]
                     )
-            rows = named_rows(raw, mapping, start, duration)
             word_times = [] if mode == "accurate" or (speaker_count or 0) > 1 or hints else None
-            caption_source = "Timed captions" if rows else "Local Whisper"
             mono = temp / "voices-16k.wav"
             # The game can use an authored cast sheet directly, including any
             # simultaneous lines. Studio-only preparation also finds review regions.
             mapped_for_game = (
                 options.get("install") is True
-                and mapping
+                and (mapping or using_youtube_captions)
                 and rows
                 and all(row[3] for row in rows)
             )
@@ -874,7 +893,7 @@ def prepare(options, report, *, project_id=None, metadata=None, preview_dir=None
                     caption_source = "Unavailable"
                     notes.append("Transcription failed. " + str(exc)[:250])
             word_speakers, review_reasons = {}, {}
-            if mode == "accurate" or (word_times and caption_source == "Local Whisper"):
+            if not using_youtube_captions and (mode == "accurate" or (word_times and caption_source == "Local Whisper")):
                 possible_handoffs = handoffs.candidates(rows, segments)
                 windows = handoffs.decode_windows(possible_handoffs, duration)
                 if windows and caption_source == "Timed captions":

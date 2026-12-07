@@ -8,9 +8,10 @@ For a 2-minute video, it takes about 15 minutes on average to go from a YouTube 
 
 1. Download the [latest Windows ZIP](https://github.com/Ashy99/dub-studio/releases/latest/download/DubStudio-Windows-x64.zip), extract the whole folder, and open `DubStudio.exe`.
 2. Choose **Add clip**, paste the YouTube link and enter roughly how many people speak, or leave it on **Auto**. For videos over 2:30, choose the section to dub.
-   Keep **Fast**, or choose **More accurate (slower)** for a more detailed transcription pass. Studio asks before downloading Whisper Medium (about 1.5 GB).
+   To use the video’s own words and timing, tick **Use YouTube captions**. Studio tries creator captions first, then automatic captions. If neither has lines for your clip, Studio transcribes it locally.
+   For local transcription, keep **Fast** or choose **More accurate (slower)**. Studio asks before downloading Whisper Medium (about 1.5 GB). Caption imports fall back to **Fast** if Medium isn’t installed.
 
-   <img src="docs/screenshots/add-clip.png" width="440" alt="Add a clip with a YouTube link, eight speakers, and the speaker marking and review options enabled.">
+   <img src="docs/screenshots/add-clip.png" width="440" alt="Add a clip with YouTube captions enabled, eight speakers, speaker marking and uncertain line review.">
 
 3. Choose **Create playable map**. If you enabled **Mark speakers on video**, box each character during two short lines where they speak alone. In the *Night Relay* demo below, Mara is the voice at the larger radio dish. Save each example, then choose **Create playable map** to continue.
 

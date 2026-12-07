@@ -199,7 +199,8 @@ def worker_main(stage):
             return 0
         if project is None:
             preview_dir = args.get("previewDir")
-            ensure(report, not preview_dir and "://" in str(options.get("source", "")))
+            needs_youtube = not preview_dir or options.get("useYoutubeCaptions") is True
+            ensure(report, needs_youtube and "://" in str(options.get("source", "")))
             if args.get("previewOnly"):
                 directory = project_dir(key)
                 directory.mkdir()

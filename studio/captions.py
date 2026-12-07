@@ -42,11 +42,11 @@ def subtitles(raw, kind):
 
 def clipped(items, start, length):
     result = []
-    for s, e, text in items:
+    for s, e, text, *labels in items:
         a, b = max(0, s - start), min(length, e - start)
         text = " ".join(text.split())
         if b - a >= 0.06 and text:
-            result.append((round(a, 3), round(b, 3), text))
+            result.append((round(a, 3), round(b, 3), text, *labels))
     return result
 
 
