@@ -9,7 +9,7 @@ datas += [(str(p), 'demo') for p in Path('demo').iterdir()
           if p.is_file() and p.suffix in {'.wav', '.mp4', '.json', '.md'}]
 for dist in distributions():
     for file in dist.files or ():
-        if '.dist-info/' not in str(file).replace('\\','/'):
+        if '__pycache__' in file.parts or '.dist-info/' not in str(file).replace('\\','/'):
             continue
         if file.name.lower().startswith(('license','copying','notice','authors')):
             source = Path(dist.locate_file(file))
